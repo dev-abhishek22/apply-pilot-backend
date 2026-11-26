@@ -1,0 +1,33 @@
+# Python environment and caches
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Local runtime data
+applications.db
+sessions/
+data/
+storage/
+playwright-report/
+test-results/
+*.log
+
+# Editors and operating systems
+.DS_Store
+.idea/
+.vscode/
+.kiro/

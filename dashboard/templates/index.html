@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <title>{{ title }}</title>
+    <link rel="stylesheet" href="{{ url_for('static', path='/dashboard.css') }}" />
+  </head>
+  <body>
+    <div class="ambient ambient-one"></div>
+    <div class="ambient ambient-two"></div>
+    <main class="shell">
+      <header class="topbar">
+        <div class="brand-wrap">
+          <div class="brand-mark" aria-hidden="true"><span></span><span></span><span></span></div>
+          <div>
+            <p class="eyebrow">JOB APPLY MCP</p>
+            <h1>Opportunity cockpit</h1>
+          </div>
+        </div>
+        <div class="topbar-actions">
+          <div class="health" title="Dashboard is connected to the local API">
+            <span class="health-dot"></span>
+            <span>Local &amp; private</span>
+          </div>
+          <button class="button button-ghost" id="refreshButton" type="button">
+            <span aria-hidden="true">↻</span> Refresh
+          </button>
+        </div>
+      </header>
+
+      <section class="hero" aria-labelledby="hero-title">
+        <div>
+          <p class="hero-kicker">Your strongest matches, in one calm queue.</p>
+          <h2 id="hero-title">Review signal.<br /><span>Skip the noise.</span></h2>
+        </div>
+        <p class="hero-copy">
+          Jobs are ranked from your profile. External applications stay in a manual queue;
+          confirmed submissions remain separate and auditable.
+        </p>
+      </section>
+
+      <section class="stats-grid" aria-label="Job summary">
+        <article class="stat-card stat-accent">
+          <span class="stat-label">Strong matches</span>
+          <strong class="stat-value" id="statTotal">—</strong>
+          <span class="stat-detail">in your review queue</span>
+        </article>
+        <article class="stat-card">
+          <span class="stat-label">New</span>
+          <strong class="stat-value" id="statNew">—</strong>
+          <span class="stat-detail">not reviewed yet</span>
+        </article>
+        <article class="stat-card">
+          <span class="stat-label">Manual apply</span>
+          <strong class="stat-value" id="statManual">—</strong>
+          <span class="stat-detail">external destinations</span>
+        </article>
+        <article class="stat-card">
+          <span class="stat-label">Applied</span>
+          <strong class="stat-value" id="statApplied">—</strong>
+          <span class="stat-detail">confirmed in 30 days + manually marked</span>
+        </article>
+      </section>
+
+      <section class="workspace">
+        <div class="workspace-header">
+          <div>
+            <p class="eyebrow">REVIEW QUEUE</p>
+            <h3>Matched opportunities</h3>
+          </div>
+          <p class="result-count" id="resultCount">Loading jobs…</p>
+        </div>
+
+        <form class="filters" id="filterForm" role="search">
+          <label class="search-control">
+            <span class="sr-only">Search jobs</span>
+            <span aria-hidden="true">⌕</span>
+            <input id="searchInput" type="search" placeholder="Search title, company or skill" autocomplete="off" />
+          </label>
+          <label>
+            <span class="sr-only">Filter by platform</span>
+            <select id="platformFilter">
+              <option value="">All platforms</option>
+            </select>
+          </label>
+          <label>
+            <span class="sr-only">Filter by status</span>
+            <select id="statusFilter">
+              <option value="">All statuses</option>
+              <option value="new">New</option>
+              <option value="saved">Saved</option>
+              <option value="manual_required">Manual apply</option>
+              <option value="applied">Applied</option>
+              <option value="manual_applied">Manually applied</option>
+              <option value="failed">Failed</option>
+              <option value="dismissed">Dismissed</option>
+            </select>
+          </label>
+          <label class="score-control">
+            <span>Score ≥ <output id="scoreOutput">50%</output></span>
+            <input id="scoreFilter" type="range" min="0" max="100" step="5" value="50" />
+          </label>
+        </form>
+
+        <div class="table-wrap" id="jobTableWrap">
+          <table class="job-table">
+            <thead>
+              <tr>
+                <th>Opportunity</th>
+                <th>Platform</th>
+                <th>Match</th>
+                <th>Status</th>
+                <th><span class="sr-only">Actions</span></th>
+              </tr>
+            </thead>
+            <tbody id="jobRows"></tbody>
+          </table>
+          <div class="empty-state" id="emptyState" hidden>
+            <div class="empty-icon" aria-hidden="true">◇</div>
+            <h4>No jobs match these filters</h4>
+            <p>Lower the score threshold or clear a filter.</p>
+          </div>
+          <div class="loading-state" id="loadingState">
+            <span class="spinner"></span><span>Loading matched jobs</span>
+          </div>
+        </div>
+
+        <nav class="pagination" aria-label="Job results pages">
+          <button class="button button-ghost" id="prevPage" type="button">← Previous</button>
+          <span id="pageLabel">Page 1</span>
+          <button class="button button-ghost" id="nextPage" type="button">Next →</button>
+        </nav>
+      </section>
+    </main>
+
+    <dialog class="job-dialog" id="jobDialog" aria-labelledby="dialogTitle">
+      <div class="dialog-shell">
+        <button class="dialog-close" id="dialogClose" type="button" aria-label="Close details">×</button>
+        <div class="dialog-content" id="dialogContent"></div>
+      </div>
+    </dialog>
+
+    <div class="toast" id="toast" role="status" aria-live="polite"></div>
+    <script src="{{ url_for('static', path='/dashboard.js') }}" defer></script>
+  </body>
+</html>
