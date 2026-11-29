@@ -12,7 +12,7 @@ from fastapi.responses import JSONResponse
 from tools.tracker import _connect as ensure_legacy_schema
 from .database import Base, engine
 from .recovery import reconcile_interrupted_work
-from .routers import auth, connections, profile, resumes, workflow
+from .routers import auth, companies, connections, profile, resumes, workflow
 from .settings import ensure_runtime_dirs, settings
 
 
@@ -96,6 +96,7 @@ app.include_router(auth.router)
 app.include_router(profile.router)
 app.include_router(resumes.router)
 app.include_router(connections.router)
+app.include_router(companies.router)
 app.include_router(workflow.router)
 
 

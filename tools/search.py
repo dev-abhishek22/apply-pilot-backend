@@ -1114,6 +1114,37 @@ PLATFORM_SCRAPERS = {
 # Public API
 # ---------------------------------------------------------------------------
 
+def _prepare_search_queries(
+    keywords: list[str] | None,
+    search_queries: list[str] | None,
+    *,
+    remote: bool,
+) -> list[str]:
+    """Prepare stable, de-duplicated query text without opening a browser."""
+    base_keywords = keywords or list(PROFILE.default_search_keywords)
+    if search_queries is None:
+        queries = [", ".join(base_keywords)]
+    else:
+        queries = []
+        seen: set[str] = set()
+        for value in search_queries:
+            query = str(value or "").strip()
+            key = query.casefold()
+            if query and key not in seen:
+                seen.add(key)
+                queries.append(query)
+        if not queries:
+            queries = [", ".join(base_keywords)]
+    if remote:
+        queries = [
+            query
+            if re.search(r"\bremote\b", query, re.IGNORECASE)
+            else f"{query} remote"
+            for query in queries
+        ]
+    return queries
+
+
 async def search_jobs(
     keywords: list[str] | None = None,
     location: str = "India",
@@ -1122,6 +1153,7 @@ async def search_jobs(
     platforms: list[str] | None = None,
     days: int = 30,
     fetch_jd: bool = True,
+    search_queries: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """
     Search job platforms concurrently and return merged results.
@@ -1129,13 +1161,15 @@ async def search_jobs(
     *days* is passed to each platform's own recency filter where supported
     (e.g. LinkedIn's "Past N hours/days" search filter) rather than only
     filtering client-side after scraping.
-    """
-    if not keywords:
-        keywords = list(PROFILE.default_search_keywords)
 
-    kw_string = ", ".join(keywords)
-    if remote:
-        kw_string += " remote"
+    When *search_queries* is supplied, every query is visited sequentially in
+    the same platform page/context.  This is used for company-targeted search
+    without paying the cost of launching a browser for every role/company
+    combination.  Omitting it preserves the original combined-keyword query.
+    """
+    query_terms = _prepare_search_queries(
+        keywords, search_queries, remote=remote
+    )
 
     # Determine which platforms to search
     active_platforms = (
@@ -1151,6 +1185,66 @@ async def search_jobs(
 
     platform_results: list = []
 
+    async def _scrape_queries(
+        platform: str,
+        page: Page,
+    ) -> list[JobResult]:
+        scraper = PLATFORM_SCRAPERS[platform]
+        merged: dict[str, JobResult] = {}
+        failures: list[str] = []
+        for query in query_terms:
+            url = PLATFORM_BUILDERS[platform](
+                query, location, experience_years, days
+            )
+            try:
+                if platform == "linkedin":
+                    results = await scraper(page, url, fetch_jd)
+                else:
+                    results = await scraper(page, url)
+            except Exception as exc:
+                logger.error(
+                    "%s search failed for %r: %s", platform, query, exc
+                )
+                failures.append(f"{query}: {exc}")
+                continue
+            for job in results:
+                key = str(job.apply_url or "").strip()
+                if not key:
+                    key = "|".join(
+                        (
+                            platform,
+                            str(job.title or "").casefold(),
+                            str(job.company or "").casefold(),
+                            str(job.location or "").casefold(),
+                        )
+                    )
+                current = merged.get(key)
+                if current is None or float(job.match_score or 0) > float(
+                    current.match_score or 0
+                ):
+                    merged[key] = job
+        if failures and not merged:
+            raise RuntimeError("; ".join(failures))
+        results = sorted(
+            merged.values(), key=lambda job: job.match_score, reverse=True
+        )
+        if failures:
+            results.append(
+                JobResult(
+                    title=(
+                        f"[SEARCH] {platform} completed with "
+                        f"{len(failures)} query error(s): {failures[0][:500]}"
+                    ),
+                    company="",
+                    location="",
+                    salary="",
+                    apply_url="",
+                    match_score=0,
+                    platform=platform,
+                )
+            )
+        return results
+
     async with async_playwright() as pw:
         # --- LinkedIn: use persistent browser profile ---
         if linkedin_platforms:
@@ -1158,19 +1252,21 @@ async def search_jobs(
             Path(profile_dir).mkdir(parents=True, exist_ok=True)
             BROWSER_PROFILES_DIR.chmod(0o700)
             Path(profile_dir).chmod(0o700)
+            li_ctx = None
             try:
                 li_ctx = await pw.firefox.launch_persistent_context(
                     profile_dir, headless=headless,
                     viewport={"width": 1280, "height": 800},
                 )
                 li_page = li_ctx.pages[0] if li_ctx.pages else await li_ctx.new_page()
-                li_url = PLATFORM_BUILDERS["linkedin"](kw_string, location, experience_years, days)
-                li_results = await _scrape_linkedin(li_page, li_url, fetch_jd)
+                li_results = await _scrape_queries("linkedin", li_page)
                 platform_results.append(li_results)
-                await li_ctx.close()
             except Exception as exc:
                 logger.error("LinkedIn scrape failed: %s", exc)
                 platform_results.append(exc)
+            finally:
+                if li_ctx is not None:
+                    await li_ctx.close()
 
         # --- Other platforms: shared browser context ---
         if other_platforms:
@@ -1186,17 +1282,12 @@ async def search_jobs(
             for platform in other_platforms:
                 await load_cookies(context, platform)
 
-            # Build URLs
-            urls: dict[str, str] = {}
-            for platform in other_platforms:
-                urls[platform] = PLATFORM_BUILDERS[platform](kw_string, location, experience_years, days)
-
-            # Scrape concurrently — one page per platform
+            # Scrape platforms concurrently, with each platform reusing one
+            # page for all of its explicit search queries.
             async def _run(platform: str) -> list[JobResult]:
                 page = await context.new_page()
                 try:
-                    scraper = PLATFORM_SCRAPERS[platform]
-                    return await scraper(page, urls[platform])
+                    return await _scrape_queries(platform, page)
                 finally:
                     await page.close()
 

@@ -14,10 +14,12 @@ from sqlalchemy import func, select
 from automation.pipeline import canonical_job_url
 from automation.queue import TaskEnvelope
 from local_api.database import SessionLocal
+from local_api.form_answers import prepare_form_answer_records
 from local_api.models import (
     ApplicationBatch,
     ApplicationBatchItem,
     ApplicationEvent,
+    ApplicationFormAnswer,
     AutomationTask,
     JobMatch,
     SearchRun,
@@ -145,7 +147,7 @@ class SQLAlchemyTaskRepository:
     def _complete_task(task_id, result):
         with SessionLocal.begin() as db:
             task = db.get(AutomationTask, task_id)
-            if task is None:
+            if task is None or task.status == "cancelled":
                 return
             task.status = "completed"
             task.result = dict(result)
@@ -162,7 +164,7 @@ class SQLAlchemyTaskRepository:
     def _fail_task(task_id, error, retry):
         with SessionLocal.begin() as db:
             task = db.get(AutomationTask, task_id)
-            if task is None:
+            if task is None or task.status == "cancelled":
                 return
             task.error = str(error)[:10000]
             task.locked_at = None
@@ -380,6 +382,68 @@ class SQLAlchemyApplicationPersistence:
                         if match and match.user_id == self.user_id:
                             match.review_status = "applying"
 
+    async def item_started(
+        self, batch_id: int | str, event: dict[str, Any]
+    ) -> None:
+        await asyncio.to_thread(
+            self._item_started, int(batch_id), dict(event)
+        )
+
+    def _item_started(self, batch_id: int, event: dict[str, Any]) -> None:
+        job_id = event.get("job_match_id") or event.get("id")
+        source_url = str(
+            event.get("apply_url") or event.get("source_url") or ""
+        ).strip()
+        with SessionLocal.begin() as db:
+            batch = db.get(ApplicationBatch, batch_id)
+            if batch is None or batch.user_id != self.user_id:
+                return
+            match = db.get(JobMatch, int(job_id)) if job_id else None
+            if match is None and source_url:
+                normalized = canonical_job_url(source_url)
+                url_hash = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+                match = db.scalar(
+                    select(JobMatch).where(
+                        JobMatch.user_id == self.user_id,
+                        JobMatch.url_hash == url_hash,
+                    )
+                )
+            if match is None or match.user_id != self.user_id:
+                return
+            item = db.scalar(
+                select(ApplicationBatchItem).where(
+                    ApplicationBatchItem.batch_id == batch_id,
+                    ApplicationBatchItem.job_match_id == match.id,
+                )
+            )
+            if item is None:
+                return
+            now = utc_now()
+            batch.status = "running"
+            batch.started_at = batch.started_at or now
+            item.status = "running"
+            item.started_at = item.started_at or now
+            match.review_status = "applying"
+            position = max(1, int(event.get("position") or 1))
+            total = max(position, int(event.get("total") or batch.total_count or 1))
+            db.add(
+                ApplicationEvent(
+                    batch_item_id=item.id,
+                    status="applying",
+                    message=f"Applying to {match.title} at {match.company}",
+                    event_data={
+                        "job_match_id": match.id,
+                        "platform": str(event.get("platform") or match.platform),
+                        "title": str(event.get("title") or match.title),
+                        "company": str(event.get("company") or match.company),
+                        "location": event.get("location") or match.location,
+                        "apply_url": source_url or match.source_url,
+                        "position": position,
+                        "total": total,
+                    },
+                )
+            )
+
     async def record_outcome(
         self, batch_id: int | str, outcome: dict[str, Any]
     ) -> None:
@@ -428,6 +492,21 @@ class SQLAlchemyApplicationPersistence:
                 or outcome.get("external_apply_url")
                 or ""
             ).strip()
+            for answer in prepare_form_answer_records(outcome.get("qa_log")):
+                db.add(
+                    ApplicationFormAnswer(
+                        user_id=self.user_id,
+                        batch_id=batch.id,
+                        batch_item_id=item.id,
+                        job_match_id=match.id,
+                        platform=str(
+                            outcome.get("platform") or match.platform or "unknown"
+                        )[:64],
+                        application_outcome=status[:32],
+                        attempt_number=item.attempt_count,
+                        **answer,
+                    )
+                )
             if status == "manual_required":
                 if external_url:
                     match.external_apply_url = external_url

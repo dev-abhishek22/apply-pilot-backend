@@ -204,9 +204,9 @@ TOOLS: list[Tool] = [
                 },
                 "max_per_company": {
                     "type": "integer",
-                    "default": 2,
+                    "default": 10,
                     "description": (
-                        "Cap applications to any one company (default 2). "
+                        "Cap applications to any one company (default 10). "
                         "Counts applications already recorded in the last "
                         "company_window_days, so the cap holds across "
                         "consecutive batches instead of resetting each run."
@@ -337,7 +337,7 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
                 jobs=arguments["jobs"],
                 max_applications=arguments.get("max_applications", 10),
                 dry_run=arguments.get("dry_run", True),
-                max_per_company=arguments.get("max_per_company", 2),
+                max_per_company=arguments.get("max_per_company", 10),
                 company_window_days=arguments.get("company_window_days", 1),
             )
             return [TextContent(type="text", text=json.dumps(result, indent=2))]

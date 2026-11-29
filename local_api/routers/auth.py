@@ -88,9 +88,17 @@ def _remote_preference(value) -> str:
     return "any"
 
 
-def _cookie(response: Response, token: str) -> None:
-    response.set_cookie(settings.cookie_name, token, max_age=settings.token_ttl_days * 86400,
-                        httponly=True, secure=False, samesite="lax", path="/")
+def _cookie(response: Response, token: str, *, remember_me: bool) -> None:
+    """Set either a browser-session cookie or a persistent seven-day cookie."""
+    response.set_cookie(
+        settings.cookie_name,
+        token,
+        max_age=settings.token_ttl_days * 86400 if remember_me else None,
+        httponly=True,
+        secure=False,
+        samesite="lax",
+        path="/",
+    )
 
 
 def seed_profile_from_config(db: Session, user: User, overwrite: bool = False) -> CandidateProfile:
@@ -212,7 +220,7 @@ def signup(payload: SignupRequest, response: Response, db: Session = Depends(get
     except Exception:
         db.rollback()
         logger.exception("Owner created, but existing local profile files could not be imported")
-    _cookie(response, create_session_token(user.id))
+    _cookie(response, create_session_token(user.id), remember_me=True)
     return user
 
 
@@ -221,7 +229,11 @@ def login(payload: LoginRequest, response: Response, db: Session = Depends(get_d
     user = db.scalar(select(User).where(User.email == str(payload.email).lower()))
     if not user or not verify_password(payload.password, user.password_hash):
         raise HTTPException(status_code=401, detail="Invalid email or password")
-    _cookie(response, create_session_token(user.id))
+    _cookie(
+        response,
+        create_session_token(user.id),
+        remember_me=payload.remember_me,
+    )
     return user
 
 

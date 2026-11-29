@@ -156,16 +156,53 @@ class PlatformConnection(TimestampMixin, Base):
     last_error: Mapped[str | None] = mapped_column(Text)
 
 
+class TargetCompany(TimestampMixin, Base):
+    __tablename__ = "target_companies"
+    __table_args__ = (
+        UniqueConstraint(
+            "user_id", "normalized_name", name="uq_user_target_company"
+        ),
+        Index("idx_target_companies_user_name", "user_id", "normalized_name"),
+    )
+    id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, autoincrement=True
+    )
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("app_users.id", ondelete="CASCADE"), nullable=False
+    )
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    normalized_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    source: Mapped[str] = mapped_column(
+        String(32), default="custom", nullable=False
+    )
+    website: Mapped[str | None] = mapped_column(String(2048))
+
+
 class SearchRun(TimestampMixin, Base):
     __tablename__ = "search_runs"
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("app_users.id", ondelete="CASCADE"), nullable=False)
     status: Mapped[str] = mapped_column(String(32), default="queued", nullable=False)
     keywords: Mapped[list[str]] = mapped_column(JSON, nullable=False)
+    preferred_keywords: Mapped[list[str]] = mapped_column(
+        JSON, default=list, nullable=False
+    )
+    excluded_keywords: Mapped[list[str]] = mapped_column(
+        JSON, default=list, nullable=False
+    )
     platforms: Mapped[list[str]] = mapped_column(JSON, nullable=False)
+    target_companies: Mapped[list[str]] = mapped_column(
+        JSON, default=list, nullable=False
+    )
     location: Mapped[str] = mapped_column(String(255), default="India", nullable=False)
     remote: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     max_age_days: Mapped[int] = mapped_column(Integer, default=30, nullable=False)
+    max_results: Mapped[int] = mapped_column(
+        Integer,
+        default=100,
+        server_default="100",
+        nullable=False,
+    )
     min_score: Mapped[Decimal] = mapped_column(Numeric(5, 3), default=0, nullable=False)
     discovered_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     recommended_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
@@ -247,6 +284,61 @@ class ApplicationEvent(Base):
     message: Mapped[str | None] = mapped_column(Text)
     event_data: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, nullable=False)
+
+
+class ApplicationFormAnswer(TimestampMixin, Base):
+    """One non-sensitive answer filled during an automated application attempt."""
+
+    __tablename__ = "application_form_answers"
+    __table_args__ = (
+        Index("idx_form_answers_user_created", "user_id", "created_at"),
+        Index(
+            "idx_form_answers_user_question",
+            "user_id",
+            "normalized_question",
+        ),
+        Index("idx_form_answers_batch_item", "batch_item_id"),
+    )
+    id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, autoincrement=True
+    )
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("app_users.id", ondelete="CASCADE"), nullable=False
+    )
+    batch_id: Mapped[int] = mapped_column(
+        ForeignKey("application_batches.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    batch_item_id: Mapped[int] = mapped_column(
+        ForeignKey("application_batch_items.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    job_match_id: Mapped[int] = mapped_column(
+        ForeignKey("job_matches.id", ondelete="CASCADE"), nullable=False
+    )
+    platform: Mapped[str] = mapped_column(String(64), nullable=False)
+    question: Mapped[str] = mapped_column(Text, nullable=False)
+    normalized_question: Mapped[str] = mapped_column(String(512), nullable=False)
+    answer: Mapped[str | None] = mapped_column(Text)
+    answer_status: Mapped[str] = mapped_column(
+        String(32), default="answered", nullable=False
+    )
+    field_type: Mapped[str] = mapped_column(
+        String(32), default="unknown", nullable=False
+    )
+    answer_source: Mapped[str] = mapped_column(
+        String(64), default="automation", nullable=False
+    )
+    confidence: Mapped[Decimal | None] = mapped_column(Numeric(5, 4))
+    application_outcome: Mapped[str] = mapped_column(String(32), nullable=False)
+    attempt_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    sequence_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    review_status: Mapped[str] = mapped_column(
+        String(32), default="unreviewed", nullable=False
+    )
+    corrected_answer: Mapped[str | None] = mapped_column(Text)
+    review_notes: Mapped[str | None] = mapped_column(Text)
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime)
 
 
 class AutomationTask(TimestampMixin, Base):

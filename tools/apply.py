@@ -7,10 +7,14 @@ from __future__ import annotations
 
 import asyncio
 from datetime import date, datetime
+from functools import wraps
+import inspect
 import logging
+import os
 import random
 import re
-from typing import Any
+import unicodedata
+from typing import Any, Awaitable, Callable
 from urllib.parse import urljoin, urlparse
 
 from playwright.async_api import Page, async_playwright
@@ -34,7 +38,215 @@ logger = logging.getLogger(__name__)
 # Smart form auto-filler
 # ---------------------------------------------------------------------------
 
-async def _autofill_fields(page: Page, cfg: AppConfig) -> int:
+_SENSITIVE_FORM_QUESTION = re.compile(
+    r"\b(?:password|passcode|otp|captcha|security\s*answer|"
+    r"security\s*question|secret|pin|cvv|card\s*number|bank\s*account|"
+    r"aadhaar|aadhar|pan\s*(?:number|card)|passport\s*number|"
+    r"social\s*security|ssn)\b|(?:verification|authentication)[-_\s]*code|"
+    r"one[-_\s]*time[-_\s]*(?:password|code)",
+    re.IGNORECASE,
+)
+_FORM_QUESTION_DYNAMIC_SUFFIX = re.compile(
+    r"\s+(?:enter\s+your\s+answer\s+)?\d+\s+characters?\s+left\s*$",
+    re.IGNORECASE,
+)
+
+
+def _normalize_form_question_key(value: Any) -> str:
+    text = unicodedata.normalize("NFKC", str(value or ""))
+    text = " ".join(text.split())
+    text = _FORM_QUESTION_DYNAMIC_SUFFIX.sub("", text)
+    text = re.sub(r"\s*\*+\s*$", "", text)
+    return text.casefold()[:512]
+
+
+def _reviewed_form_answer(cfg: AppConfig, question: Any) -> str | None:
+    rules = (cfg.autofill or {}).get("_reviewed_form_answers") or {}
+    if not isinstance(rules, dict):
+        return None
+    key = _normalize_form_question_key(question)
+    value = rules.get(key)
+    if value is None:
+        return None
+    answer = str(value).strip()
+    return answer or None
+
+
+_SAFE_OPTION_ANSWER_ALIASES = {
+    "yes": "yes",
+    "true": "yes",
+    "no": "no",
+    "false": "no",
+    "not applicable": "not_applicable",
+    "n/a": "not_applicable",
+    "na": "not_applicable",
+}
+
+
+def _normalize_option_answer(value: Any) -> str:
+    text = unicodedata.normalize("NFKC", str(value or ""))
+    return " ".join(text.split()).casefold()
+
+
+def _option_answers_match(candidate: Any, answer: Any) -> bool:
+    """Match a reviewed categorical answer without fuzzy coercion.
+
+    Substring matching is unsafe for categorical fields: for example, ``No``
+    must never select ``Not applicable``.  Accept only a normalized exact
+    match or an explicitly listed semantic alias such as No/False.
+    """
+    candidate_key = _normalize_option_answer(candidate)
+    answer_key = _normalize_option_answer(answer)
+    if not candidate_key or not answer_key:
+        return False
+    if candidate_key == answer_key:
+        return True
+    candidate_alias = _SAFE_OPTION_ANSWER_ALIASES.get(candidate_key)
+    answer_alias = _SAFE_OPTION_ANSWER_ALIASES.get(answer_key)
+    return bool(candidate_alias and candidate_alias == answer_alias)
+
+
+def _option_matching_answer(options: list[Any], answer: Any) -> str | None:
+    target = _normalize_option_answer(answer)
+    if not target:
+        return None
+    placeholders = {
+        "select",
+        "select option",
+        "select an option",
+        "choose",
+        "choose option",
+        "choose an option",
+        "please select",
+        "-",
+    }
+    labels = [
+        label
+        for option in options
+        if (label := " ".join(str(option or "").split()))
+        and label.casefold() not in placeholders
+    ]
+    return next(
+        (label for label in labels if _option_answers_match(label, target)),
+        None,
+    )
+
+
+def _append_qa_log(
+    qa_log: list[dict[str, Any]],
+    *,
+    question: Any,
+    answer: Any,
+    field_type: str,
+    source: str,
+    answer_status: str | None = None,
+    confidence: Any = None,
+) -> None:
+    """Append one deduplicated, persistence-safe form answer.
+
+    Authentication and identity-verification secrets are never retained in
+    memory as answer history.  Their question is useful for diagnosing why a
+    form stopped, so keep a redacted marker instead of the submitted value.
+    """
+    clean_question = re.sub(r"\s+", " ", str(question or "")).strip()
+    clean_question = clean_question[:500] or "Unlabelled form field"
+    clean_field_type = str(field_type or "text")[:32]
+    sensitive = bool(_SENSITIVE_FORM_QUESTION.search(clean_question)) or (
+        clean_field_type.casefold()
+        in {"password", "hidden", "one-time-code", "otp", "secret"}
+    )
+    clean_answer = None if answer is None or sensitive else str(answer).strip()
+    requested_status = str(answer_status or "").strip().casefold()
+    status = (
+        "redacted"
+        if sensitive
+        else requested_status
+        if requested_status in {"answered", "unanswered"}
+        else "answered"
+        if clean_answer
+        else "unanswered"
+    )
+    entry = {
+        "question": clean_question,
+        "answer": clean_answer,
+        "type": clean_field_type,
+        "source": str(source or "profile_rule")[:64],
+        "status": status,
+    }
+    if confidence not in (None, ""):
+        entry["confidence"] = confidence
+    identity = (
+        clean_question.casefold(),
+        clean_answer,
+        entry["type"],
+        status,
+    )
+    if any(
+        (
+            str(existing.get("question") or "").strip().casefold(),
+            existing.get("answer"),
+            str(existing.get("type") or "text")[:32],
+            str(existing.get("status") or ("answered" if existing.get("answer") else "unanswered")),
+        )
+        == identity
+        for existing in qa_log
+    ):
+        return
+    qa_log.append(entry)
+
+
+def _finalize_apply_result(result: dict[str, Any]) -> dict[str, Any]:
+    """Normalize the form audit contract and enforce secret redaction."""
+    finalized = dict(result)
+    normalized: list[dict[str, Any]] = []
+    for raw in finalized.get("qa_log") or []:
+        if not isinstance(raw, dict):
+            continue
+        _append_qa_log(
+            normalized,
+            question=raw.get("question"),
+            answer=raw.get("answer"),
+            field_type=str(raw.get("field_type") or raw.get("type") or "text"),
+            source=str(
+                raw.get("answer_source") or raw.get("source") or "profile_rule"
+            ),
+            answer_status=str(
+                raw.get("answer_status") or raw.get("status") or ""
+            ),
+            confidence=raw.get("confidence"),
+        )
+    finalized["qa_log"] = normalized
+
+    unanswered = [
+        re.sub(r"\s+", " ", str(question)).strip()[:500]
+        for question in (finalized.get("unanswered_questions") or [])
+        if str(question or "").strip()
+    ]
+    unanswered.extend(
+        str(entry["question"])
+        for entry in normalized
+        if entry.get("answer") is None and entry.get("status") == "unanswered"
+    )
+    unanswered = list(dict.fromkeys(unanswered))
+    if unanswered or "unanswered_questions" in finalized:
+        finalized["unanswered_questions"] = unanswered
+    return finalized
+
+
+def _audited_applyer(func):
+    """Ensure every platform result exposes a safe, structured QA log."""
+    @wraps(func)
+    async def wrapped(page: Page, cfg: AppConfig, cover_note: str) -> dict[str, Any]:
+        return _finalize_apply_result(await func(page, cfg, cover_note))
+
+    return wrapped
+
+
+async def _autofill_fields(
+    page: Page,
+    cfg: AppConfig,
+    qa_log: list[dict[str, Any]] | None = None,
+) -> int:
     """
     Scan all visible input/select/textarea fields on the page and fill them
     using the autofill config via JavaScript for reliability.
@@ -92,12 +304,15 @@ async def _autofill_fields(page: Page, cfg: AppConfig) -> int:
     pref_locs = af.get("preferred_locations", [])
 
     # ---- Use JavaScript to find and fill all visible fields ----
-    filled = await page.evaluate(r'''(config) => {
+    result = await page.evaluate(r'''(config) => {
         const answers = config.answers;
         const prefLocs = config.prefLocs;
         const expMap = config.expMap || {};
         const totalExperience = Number.parseFloat(config.totalExperience);
+        const reviewedAnswers = config.reviewedAnswers || {};
+        const optionAliases = config.optionAliases || {};
         let filled = 0;
+        const qa = [];
 
         function getContext(el) {
             const ph = (el.placeholder || "").toLowerCase();
@@ -122,6 +337,100 @@ async def _autofill_fields(page: Page, cfg: AppConfig) -> int:
         function triggerChange(el) {
             el.dispatchEvent(new Event("input", {bubbles: true}));
             el.dispatchEvent(new Event("change", {bubbles: true}));
+        }
+
+        function setNativeValue(el, value) {
+            const prototype = el.tagName === "TEXTAREA"
+                ? window.HTMLTextAreaElement.prototype
+                : window.HTMLInputElement.prototype;
+            const setter = Object.getOwnPropertyDescriptor(
+                prototype, "value"
+            )?.set;
+            if (setter) setter.call(el, value);
+            else el.value = value;
+        }
+
+        function questionFor(el, fallback = "") {
+            const clean = value => String(value || "").replace(/\s+/g, " ").trim();
+            const aria = clean(el.getAttribute("aria-label"));
+            if (aria) return aria.slice(0, 500);
+            if (el.id) {
+                const label = document.querySelector('label[for="' + CSS.escape(el.id) + '"]');
+                const text = clean(label?.textContent);
+                if (text) return text.slice(0, 500);
+            }
+            const wrappingLabel = el.closest("label");
+            const wrapped = clean(wrappingLabel?.textContent);
+            if (wrapped) return wrapped.slice(0, 500);
+            const placeholder = clean(el.placeholder);
+            if (placeholder) return placeholder.slice(0, 500);
+            const name = clean(el.name);
+            if (name) return name.slice(0, 500);
+            const parent = el.closest("div, li, td, fieldset");
+            const parentText = clean(parent?.textContent);
+            return (parentText || clean(fallback) || "Unlabelled form field").slice(0, 500);
+        }
+
+        function normalizeQuestion(value) {
+            return String(value || "")
+                .normalize("NFKC")
+                .replace(/\s+/g, " ")
+                .trim()
+                .replace(/\s+(?:enter\s+your\s+answer\s+)?\d+\s+characters?\s+left\s*$/i, "")
+                .replace(/\s*\*+\s*$/, "")
+                .toLowerCase()
+                .slice(0, 512);
+        }
+
+        function normalizeOptionAnswer(value) {
+            return String(value || "")
+                .normalize("NFKC")
+                .replace(/\s+/g, " ")
+                .trim()
+                .toLowerCase();
+        }
+
+        function optionAnswersMatch(candidate, answer) {
+            const candidateKey = normalizeOptionAnswer(candidate);
+            const answerKey = normalizeOptionAnswer(answer);
+            if (!candidateKey || !answerKey) return false;
+            if (candidateKey === answerKey) return true;
+            const candidateAlias = optionAliases[candidateKey];
+            const answerAlias = optionAliases[answerKey];
+            return Boolean(candidateAlias && candidateAlias === answerAlias);
+        }
+
+        function reviewedAnswerFor(el, explicitQuestion = "", fallback = "") {
+            const key = normalizeQuestion(
+                explicitQuestion || questionFor(el, fallback)
+            );
+            if (!Object.prototype.hasOwnProperty.call(reviewedAnswers, key)) {
+                return null;
+            }
+            const value = String(reviewedAnswers[key] ?? "").trim();
+            return value || null;
+        }
+
+        function isSensitiveField(el, question = "") {
+            const secretHint = [el?.type, el?.autocomplete, el?.name, el?.id]
+                .map(value => String(value || ""))
+                .join(" ");
+            return /\b(password|passcode|otp|captcha|security\s*answer|security\s*question|secret|pin|cvv|card\s*number|bank\s*account|aadhaar|aadhar|pan\s*(number|card)|passport\s*number|social\s*security|ssn)\b|(?:verification|authentication)[-_\s]*code|one[-_\s]*time[-_\s]*(password|code)/i.test(
+                question + " " + secretHint
+            );
+        }
+
+        function recordAnswer(el, answer, type, source, fallback = "", explicitQuestion = "") {
+            const question = String(explicitQuestion || questionFor(el, fallback))
+                .replace(/\s+/g, " ").trim().slice(0, 500) || "Unlabelled form field";
+            if (isSensitiveField(el, question)) return;
+            qa.push({
+                question,
+                answer: String(answer ?? ""),
+                type,
+                source,
+                status: String(answer ?? "").trim() ? "answered" : "unanswered",
+            });
         }
 
         function experienceTarget(ctx) {
@@ -168,31 +477,43 @@ async def _autofill_fields(page: Page, cfg: AppConfig) -> int:
 
         // --- Text/number/tel inputs and textareas ---
         const inputs = document.querySelectorAll(
-            'input[type="text"], input[type="number"], input[type="tel"], ' +
+            'input[type="text"], input[type="number"], input[type="tel"], input[type="email"], ' +
             'input:not([type]), textarea'
         );
         for (const inp of inputs) {
             if (!isVisible(inp)) continue;
-            if (inp.value && inp.value.trim()) continue;
             // Skip search bars
             if (inp.placeholder && /search|keyword/i.test(inp.placeholder)) continue;
 
             const ctx = getContext(inp);
+            if (isSensitiveField(inp, ctx)) continue;
+            const reviewedAnswer = reviewedAnswerFor(inp, "", ctx);
+            if (reviewedAnswer !== null) {
+                if (String(inp.value || "").trim() !== reviewedAnswer) {
+                    setNativeValue(inp, reviewedAnswer);
+                    triggerChange(inp);
+                    filled++;
+                }
+                recordAnswer(
+                    inp,
+                    reviewedAnswer,
+                    inp.tagName === "TEXTAREA" ? "textarea" : (inp.type || "text"),
+                    "reviewed_answer",
+                    ctx,
+                );
+                continue;
+            }
+            if (inp.value && inp.value.trim()) continue;
             let matched = false;
 
             if (/experience|\bexp\b|years?/.test(ctx)) {
                 const experience = experienceTarget(ctx);
                 if (experience !== null) {
-                    const nativeSetter = Object.getOwnPropertyDescriptor(
-                        window.HTMLInputElement.prototype, 'value'
-                    )?.set || Object.getOwnPropertyDescriptor(
-                        window.HTMLTextAreaElement.prototype, 'value'
-                    )?.set;
                     const value = String(experience);
-                    if (nativeSetter) nativeSetter.call(inp, value);
-                    else inp.value = value;
+                    setNativeValue(inp, value);
                     triggerChange(inp);
                     filled++;
+                    recordAnswer(inp, value, inp.tagName === "TEXTAREA" ? "textarea" : "text", "experience_rule", ctx);
                     continue;
                 }
             }
@@ -204,19 +525,11 @@ async def _autofill_fields(page: Page, cfg: AppConfig) -> int:
                 if (parts.every(p => ctx.includes(p))) {
                     // Extra guard: don't fill "company name" with person name
                     if (key === "name" && (ctx.includes("company") || ctx.includes("job"))) continue;
-                    const nativeSetter = Object.getOwnPropertyDescriptor(
-                        window.HTMLInputElement.prototype, 'value'
-                    )?.set || Object.getOwnPropertyDescriptor(
-                        window.HTMLTextAreaElement.prototype, 'value'
-                    )?.set;
-                    if (nativeSetter) {
-                        nativeSetter.call(inp, val);
-                    } else {
-                        inp.value = val;
-                    }
+                    setNativeValue(inp, val);
                     triggerChange(inp);
                     filled++;
                     matched = true;
+                    recordAnswer(inp, val, inp.tagName === "TEXTAREA" ? "textarea" : "text", "profile_rule", ctx);
                     break;
                 }
             }
@@ -229,23 +542,50 @@ async def _autofill_fields(page: Page, cfg: AppConfig) -> int:
             const ctx = getContext(sel);
             const options = Array.from(sel.options).map(o => ({
                 text: o.textContent.toLowerCase().trim(),
+                label: o.textContent.trim(),
                 value: o.value
             }));
 
             let chosen = null;
+            let chosenSource = "profile_rule";
+            const reviewedAnswer = reviewedAnswerFor(sel, "", ctx);
+            if (reviewedAnswer !== null) {
+                const eligible = options.filter(option =>
+                    option.text
+                    && !/^(?:select|choose|please select)(?:\s+(?:an?\s+)?option)?$/.test(option.text)
+                    && option.text !== "-"
+                );
+                chosen = eligible.find(option =>
+                    optionAnswersMatch(option.text, reviewedAnswer)
+                );
+                if (chosen) {
+                    chosenSource = "reviewed_answer";
+                } else {
+                    sel.selectedIndex = -1;
+                    triggerChange(sel);
+                    recordAnswer(
+                        sel,
+                        null,
+                        "select",
+                        "reviewed_answer_incompatible",
+                        ctx,
+                    );
+                    continue;
+                }
+            }
 
-            if (ctx.includes("gender")) {
+            if (!chosen && ctx.includes("gender")) {
                 const target = (answers.gender || "").toLowerCase();
                 if (target) chosen = options.find(o => o.text.includes(target));
-            } else if (ctx.includes("location") || ctx.includes("city") || ctx.includes("preferred")) {
+            } else if (!chosen && (ctx.includes("location") || ctx.includes("city") || ctx.includes("preferred"))) {
                 for (const pref of prefLocs) {
                     chosen = options.find(o => o.text.includes(pref.toLowerCase()));
                     if (chosen) break;
                 }
-            } else if (ctx.includes("notice")) {
+            } else if (!chosen && ctx.includes("notice")) {
                 const target = (answers.notice_period || "").toLowerCase();
                 if (target) chosen = options.find(o => o.text.includes(target));
-            } else if (ctx.includes("experience") || ctx.includes("exp")) {
+            } else if (!chosen && (ctx.includes("experience") || ctx.includes("exp"))) {
                 const target = experienceTarget(ctx);
                 if (target !== null) chosen = pickNumericOption(options, target);
             }
@@ -254,6 +594,13 @@ async def _autofill_fields(page: Page, cfg: AppConfig) -> int:
                 sel.value = chosen.value;
                 triggerChange(sel);
                 filled++;
+                recordAnswer(
+                    sel,
+                    chosen.label || chosen.text,
+                    "select",
+                    chosenSource,
+                    ctx,
+                );
             }
         }
 
@@ -270,9 +617,54 @@ async def _autofill_fields(page: Page, cfg: AppConfig) -> int:
         }
         for (const [name, group] of Object.entries(radioGroups)) {
             const ctx = name.toLowerCase();
-            let target = null;
-            if (ctx.includes("gender")) target = (answers.gender || "").toLowerCase();
-            else if (ctx.includes("location") || ctx.includes("remote")) target = prefLocs[0]?.toLowerCase();
+            const first = group[0]?.el;
+            const fieldset = first?.closest("fieldset");
+            const legend = fieldset?.querySelector("legend")?.textContent?.trim();
+            const radioContainer = first?.closest('[role="radiogroup"]');
+            const radioQuestion = legend
+                || radioContainer?.getAttribute("aria-label")
+                || name
+                || questionFor(first, ctx);
+            const reviewedAnswer = reviewedAnswerFor(first, radioQuestion, ctx);
+            let target = reviewedAnswer?.toLowerCase() || null;
+            let answerSource = reviewedAnswer ? "reviewed_answer" : "profile_rule";
+            if (reviewedAnswer) {
+                const reviewable = group.filter(
+                    option => option.value || option.label
+                );
+                const reviewedMatch = reviewable.find(option =>
+                    optionAnswersMatch(
+                        option.label || option.value,
+                        reviewedAnswer,
+                    )
+                );
+                if (!reviewedMatch) {
+                    for (const option of group) option.el.checked = false;
+                    recordAnswer(
+                        first,
+                        null,
+                        "radio",
+                        "reviewed_answer_incompatible",
+                        "",
+                        radioQuestion,
+                    );
+                    continue;
+                }
+                reviewedMatch.el.checked = true;
+                reviewedMatch.el.dispatchEvent(new Event("change", {bubbles: true}));
+                filled++;
+                recordAnswer(
+                    reviewedMatch.el,
+                    reviewedMatch.label || reviewedMatch.value,
+                    "radio",
+                    "reviewed_answer",
+                    "",
+                    radioQuestion,
+                );
+                continue;
+            }
+            if (!target && ctx.includes("gender")) target = (answers.gender || "").toLowerCase();
+            else if (!target && (ctx.includes("location") || ctx.includes("remote"))) target = prefLocs[0]?.toLowerCase();
 
             if (target) {
                 const match = group.find(r => r.value.includes(target) || r.label.includes(target));
@@ -280,18 +672,142 @@ async def _autofill_fields(page: Page, cfg: AppConfig) -> int:
                     match.el.checked = true;
                     match.el.dispatchEvent(new Event("change", {bubbles: true}));
                     filled++;
+                    recordAnswer(
+                        match.el,
+                        match.label || match.value,
+                        "radio",
+                        answerSource,
+                        "",
+                        radioQuestion,
+                    );
                 }
             }
         }
 
-        return filled;
+        // Capture the final value visible in the form, including values the
+        // platform or browser pre-populated before automation ran.  Python
+        // deduplicates these against values recorded while filling.
+        for (const input of inputs) {
+            if (!isVisible(input)) continue;
+            if (input.placeholder && /search|keyword/i.test(input.placeholder)) continue;
+            const value = String(input.value || "").trim();
+            if (value) {
+                recordAnswer(
+                    input,
+                    value,
+                    input.tagName === "TEXTAREA" ? "textarea" : (input.type || "text"),
+                    "existing_value",
+                );
+            }
+        }
+        for (const select of selects) {
+            if (!isVisible(select)) continue;
+            const option = select.options[select.selectedIndex];
+            const value = String(option?.textContent || "").trim();
+            if (select.value && value && !/^(?:select|choose|please select)\b/i.test(value)) {
+                recordAnswer(select, value, "select", "existing_value");
+            }
+        }
+        for (const [name, group] of Object.entries(radioGroups)) {
+            const selected = group.find(item => item.el.checked);
+            if (!selected) continue;
+            const first = group[0]?.el;
+            const fieldset = first?.closest("fieldset");
+            const legend = fieldset?.querySelector("legend")?.textContent?.trim();
+            const radioContainer = first?.closest('[role="radiogroup"]');
+            const radioQuestion = legend
+                || radioContainer?.getAttribute("aria-label")
+                || name
+                || questionFor(first, name);
+            recordAnswer(
+                selected.el,
+                selected.label || selected.value,
+                "radio",
+                "existing_value",
+                "",
+                radioQuestion,
+            );
+        }
+
+        // Required fields that remain empty must be part of the audit trail
+        // too.  This is what lets the caller learn a new question instead of
+        // merely seeing a generic "flow ended" failure.
+        const requiredFields = document.querySelectorAll(
+            'input[required], input[aria-required="true"], ' +
+            'textarea[required], textarea[aria-required="true"], ' +
+            'select[required], select[aria-required="true"]'
+        );
+        const recordedRadioGroups = new Set();
+        for (const field of requiredFields) {
+            if (!isVisible(field) || field.disabled) continue;
+            const type = (field.type || field.tagName || "text").toLowerCase();
+            if (type === "radio") {
+                const groupName = field.name || questionFor(field);
+                if (recordedRadioGroups.has(groupName)) continue;
+                recordedRadioGroups.add(groupName);
+                const group = Array.from(document.querySelectorAll('input[type="radio"]'))
+                    .filter(item => (item.name || questionFor(item)) === groupName);
+                if (!group.some(item => item.checked)) {
+                    recordAnswer(field, null, "radio", "manual_required", groupName);
+                }
+                continue;
+            }
+            if (type === "checkbox") {
+                if (!field.checked) {
+                    recordAnswer(field, null, "checkbox", "manual_required");
+                }
+                continue;
+            }
+            const value = String(field.value ?? field.textContent ?? "").trim();
+            if (!value) {
+                const fieldType = field.tagName === "SELECT"
+                    ? "select"
+                    : field.tagName === "TEXTAREA" ? "textarea" : type;
+                recordAnswer(field, null, fieldType, "manual_required");
+            }
+        }
+
+        return {filled, qa};
     }''', {
         "answers": answers,
         "prefLocs": pref_locs,
         "expMap": {str(k).lower(): v for k, v in af.get("experience", {}).items()},
         "totalExperience": af.get("total_experience", ""),
+        "reviewedAnswers": dict(af.get("_reviewed_form_answers") or {}),
+        "optionAliases": dict(_SAFE_OPTION_ANSWER_ALIASES),
     })
 
+    # Older test doubles and cached browser scripts may still return only the
+    # integer count, so keep that contract compatible while accepting the new
+    # structured result.
+    if isinstance(result, dict):
+        filled = int(result.get("filled") or 0)
+        if qa_log is not None:
+            for raw in result.get("qa") or []:
+                if not isinstance(raw, dict):
+                    continue
+                _append_qa_log(
+                    qa_log,
+                    question=raw.get("question"),
+                    answer=raw.get("answer"),
+                    field_type=str(raw.get("type") or "text"),
+                    source=str(raw.get("source") or "profile_rule"),
+                )
+        conflict = next(
+            (
+                entry
+                for entry in qa_log or []
+                if entry.get("source") == "reviewed_answer_incompatible"
+            ),
+            None,
+        )
+        if conflict is not None:
+            raise RuntimeError(
+                "Required question needs manual review because the corrected "
+                f"answer is not an available option: {conflict['question']}"
+            )
+    else:
+        filled = int(result or 0)
     if filled:
         logger.info("Autofill: filled %d fields", filled)
     return filled
@@ -684,8 +1200,10 @@ def _classify_linkedin_select(
     return None
 
 
+@_audited_applyer
 async def _apply_linkedin(page: Page, cfg: AppConfig, cover_note: str) -> dict[str, Any]:
     """Apply via LinkedIn Easy Apply, answering screening questions like Naukri."""
+    qa_log: list[dict[str, Any]] = []
     try:
         af = cfg.autofill or {}
         exp_map = dict(
@@ -694,7 +1212,6 @@ async def _apply_linkedin(page: Page, cfg: AppConfig, cover_note: str) -> dict[s
                 key=lambda kv: -len(kv[0]),
             )
         )
-        qa_log: list[dict[str, str]] = []
         submit_attempted = False
 
         # The Easy Apply control is NOT always a <button>: LinkedIn also
@@ -842,12 +1359,18 @@ async def _apply_linkedin(page: Page, cfg: AppConfig, cover_note: str) -> dict[s
             # attribute-selector like input[type="text"] — some fields
             # (e.g. a "Location (city)" autocomplete) omit the type
             # attribute entirely and were silently invisible to this query.
-            fields = await page.evaluate("""() => {
+            fields = await page.evaluate(r"""() => {
                 const modal = (document.querySelector('dialog') || document.querySelector('[role="dialog"]'));
                 if (!modal) return [];
-                const skip = new Set(['radio', 'checkbox', 'file', 'hidden', 'submit', 'button', 'image', 'range', 'color', 'date', 'time', 'datetime-local']);
-                const inputs = Array.from(modal.querySelectorAll('input')).filter(el => !skip.has(el.type));
-                inputs.push(...modal.querySelectorAll('textarea'));
+                const skip = new Set(['radio', 'checkbox', 'file', 'hidden', 'password', 'submit', 'button', 'image', 'range', 'color', 'date', 'time', 'datetime-local']);
+                const safeField = el => {
+                    const secretHint = [el.type, el.autocomplete, el.name, el.id]
+                        .map(value => String(value || '')).join(' ');
+                    return !skip.has(el.type)
+                        && !/\b(?:otp|passcode|secret|captcha)\b|(?:verification|authentication)[-_\s]*code|one[-_\s]*time[-_\s]*code/i.test(secretHint);
+                };
+                const inputs = Array.from(modal.querySelectorAll('input')).filter(safeField);
+                inputs.push(...Array.from(modal.querySelectorAll('textarea')).filter(safeField));
                 const out = [];
                 inputs.forEach(el => {
                     if (el.offsetParent === null) return;
@@ -860,6 +1383,7 @@ async def _apply_linkedin(page: Page, cfg: AppConfig, cover_note: str) -> dict[s
                         id: el.id,
                         label,
                         value: el.value,
+                        type: el.tagName === 'TEXTAREA' ? 'textarea' : (el.type || 'text'),
                         required: !!el.required || el.getAttribute('aria-required') === 'true',
                     });
                 });
@@ -867,7 +1391,40 @@ async def _apply_linkedin(page: Page, cfg: AppConfig, cover_note: str) -> dict[s
             }""")
             unanswered_required: list[str] = []
             for f in fields:
-                if f["value"] or not f["label"]:
+                if not f["label"]:
+                    continue
+                if _SENSITIVE_FORM_QUESTION.search(f["label"]):
+                    continue
+                reviewed_answer = _reviewed_form_answer(cfg, f["label"])
+                if reviewed_answer is not None:
+                    try:
+                        if str(f.get("value") or "").strip() != reviewed_answer:
+                            await modal.locator(f'[id="{f["id"]}"]').fill(
+                                reviewed_answer
+                            )
+                        _append_qa_log(
+                            qa_log,
+                            question=f["label"],
+                            answer=reviewed_answer,
+                            field_type=f.get("type") or "text",
+                            source="reviewed_answer",
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "LinkedIn: failed to reuse reviewed answer for %r: %s",
+                            f["label"],
+                            exc,
+                        )
+                        unanswered_required.append(f["label"])
+                    continue
+                if f["value"]:
+                    _append_qa_log(
+                        qa_log,
+                        question=f["label"],
+                        answer=f["value"],
+                        field_type=f.get("type") or "text",
+                        source="existing_value",
+                    )
                     continue
                 value = _classify_linkedin_text_answer(f["label"].lower(), af, exp_map, cfg)
                 if not value:
@@ -877,7 +1434,13 @@ async def _apply_linkedin(page: Page, cfg: AppConfig, cover_note: str) -> dict[s
                 locator = modal.locator(f'[id="{f["id"]}"]')
                 try:
                     await locator.fill(value)
-                    qa_log.append({"question": f["label"][:120], "answer": value, "type": "text"})
+                    _append_qa_log(
+                        qa_log,
+                        question=f["label"],
+                        answer=value,
+                        field_type="text",
+                        source="profile_rule",
+                    )
                 except Exception as exc:
                     logger.warning("LinkedIn: failed to fill %r: %s", f["label"], exc)
 
@@ -893,13 +1456,36 @@ async def _apply_linkedin(page: Page, cfg: AppConfig, cover_note: str) -> dict[s
             answered_radios = await page.evaluate(r"""(config) => {
                 const af = config.af;
                 const expMap = config.expMap;
+                const reviewedAnswers = config.reviewedAnswers || {};
+                const optionAliases = config.optionAliases || {};
                 const modal = (document.querySelector('dialog') || document.querySelector('[role="dialog"]'));
                 if (!modal) return [];
                 const answered = [];
+                const normalizeQuestion = value => String(value || '')
+                    .normalize('NFKC')
+                    .replace(/\s+/g, ' ')
+                    .trim()
+                    .replace(/\s+(?:enter\s+your\s+answer\s+)?\d+\s+characters?\s+left\s*$/i, '')
+                    .replace(/\s*\*+\s*$/, '')
+                    .toLowerCase()
+                    .slice(0, 512);
+                const normalizeOptionAnswer = value => String(value || '')
+                    .normalize('NFKC')
+                    .replace(/\s+/g, ' ')
+                    .trim()
+                    .toLowerCase();
+                const optionAnswersMatch = (candidate, answer) => {
+                    const candidateKey = normalizeOptionAnswer(candidate);
+                    const answerKey = normalizeOptionAnswer(answer);
+                    if (!candidateKey || !answerKey) return false;
+                    if (candidateKey === answerKey) return true;
+                    const candidateAlias = optionAliases[candidateKey];
+                    const answerAlias = optionAliases[answerKey];
+                    return Boolean(candidateAlias && candidateAlias === answerAlias);
+                };
                 modal.querySelectorAll('fieldset').forEach(fs => {
                     const radios = fs.querySelectorAll('input[type="radio"]');
                     if (!radios.length) return;
-                    if (Array.from(radios).some(r => r.checked)) return;
 
                     let question = '';
                     const legend = fs.querySelector('legend');
@@ -918,8 +1504,47 @@ async def _apply_linkedin(page: Page, cfg: AppConfig, cover_note: str) -> dict[s
                             const lbl = document.querySelector('label[for="' + r.id + '"]');
                             label = lbl ? lbl.textContent.trim() : '';
                         }
-                        return {clickTarget: wrapper || r, label: label || r.value || ''};
+                        return {
+                            input: r,
+                            clickTarget: wrapper || r,
+                            label: label || r.value || '',
+                        };
                     });
+                    const reviewedAnswer = String(
+                        reviewedAnswers[normalizeQuestion(question)] || ''
+                    ).trim();
+                    if (reviewedAnswer) {
+                        const reviewedOption = options.find(option =>
+                            optionAnswersMatch(option.label, reviewedAnswer)
+                        );
+                        if (reviewedOption) {
+                            if (!reviewedOption.input.checked) {
+                                reviewedOption.clickTarget.click();
+                            }
+                            answered.push({
+                                question: (question || 'Unlabelled radio question').slice(0, 120),
+                                answer: reviewedOption.label,
+                                source: 'reviewed_answer',
+                            });
+                            return;
+                        }
+                        answered.push({
+                            question: (question || 'Unlabelled radio question').slice(0, 120),
+                            unknown: true,
+                            source: 'reviewed_answer_incompatible',
+                        });
+                        return;
+                    }
+                    const checked = Array.from(radios).find(radio => radio.checked);
+                    if (checked) {
+                        const selected = options.find(option => option.input === checked);
+                        answered.push({
+                            question: (question || 'Unlabelled radio question').slice(0, 120),
+                            answer: selected?.label || checked.value || 'Selected',
+                            source: 'existing_value',
+                        });
+                        return;
+                    }
 
                     // Prefer the option whose range CONTAINS the target
                     // ("2-5 years" for 4) rather than the nearest midpoint,
@@ -1027,16 +1652,39 @@ async def _apply_linkedin(page: Page, cfg: AppConfig, cover_note: str) -> dict[s
                     }
                     if (chosen) {
                         chosen.clickTarget.click();
-                        answered.push({question: question.slice(0, 120), answer: chosen.label});
+                        answered.push({
+                            question: (question || 'Unlabelled radio question').slice(0, 120),
+                            answer: chosen.label,
+                            source: 'profile_rule',
+                        });
                     }
                 });
                 return answered;
-            }""", {"af": af, "expMap": exp_map})
+            }""", {
+                "af": af,
+                "expMap": exp_map,
+                "reviewedAnswers": dict(af.get("_reviewed_form_answers") or {}),
+                "optionAliases": dict(_SAFE_OPTION_ANSWER_ALIASES),
+            })
             for a in answered_radios:
                 if a.get("unknown"):
                     unanswered_required.append(a["question"])
+                    if a.get("source") == "reviewed_answer_incompatible":
+                        _append_qa_log(
+                            qa_log,
+                            question=a["question"],
+                            answer=None,
+                            field_type="radio",
+                            source="reviewed_answer_incompatible",
+                        )
                     continue
-                qa_log.append({"question": a["question"], "answer": a["answer"], "type": "radio"})
+                _append_qa_log(
+                    qa_log,
+                    question=a["question"],
+                    answer=a["answer"],
+                    field_type="radio",
+                    source=a.get("source") or "profile_rule",
+                )
 
             # --- <select> dropdown questions ---
             # LinkedIn's server-driven apply flow renders many screening
@@ -1059,6 +1707,7 @@ async def _apply_linkedin(page: Page, cfg: AppConfig, cover_note: str) -> dict[s
                     return {
                         id: s.id, label: label,
                         value: s.value,
+                        selected_text: s.options[s.selectedIndex]?.text || '',
                         required: !!s.required || s.getAttribute('aria-required') === 'true',
                         options: Array.from(s.options).map(o => o.text),
                     };
@@ -1066,9 +1715,55 @@ async def _apply_linkedin(page: Page, cfg: AppConfig, cover_note: str) -> dict[s
             }""")
             placeholders = {"", "-", "select an option", "please select", "choose an option"}
             for s in selects:
-                if (s.get("value") or "").strip().lower() not in placeholders:
-                    continue  # already answered (e.g. prefilled email)
                 if not s.get("label"):
+                    continue
+                current_value = (s.get("value") or "").strip()
+                current_answer = (s.get("selected_text") or current_value).strip()
+                reviewed_answer = _reviewed_form_answer(cfg, s["label"])
+                reviewed_choice = _option_matching_answer(
+                    list(s.get("options") or []), reviewed_answer
+                )
+                if reviewed_answer is not None and not reviewed_choice:
+                    _append_qa_log(
+                        qa_log,
+                        question=s["label"],
+                        answer=None,
+                        field_type="select",
+                        source="reviewed_answer_incompatible",
+                    )
+                    unanswered_required.append(s["label"])
+                    continue
+                if reviewed_choice:
+                    try:
+                        await modal.locator(
+                            f'[id="{s["id"]}"]'
+                        ).select_option(label=reviewed_choice)
+                        _append_qa_log(
+                            qa_log,
+                            question=s["label"],
+                            answer=reviewed_choice,
+                            field_type="select",
+                            source="reviewed_answer",
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "LinkedIn: failed to reuse reviewed select %r: %s",
+                            s["label"][:60],
+                            exc,
+                        )
+                        unanswered_required.append(s["label"])
+                    continue
+                if (
+                    current_value.lower() not in placeholders
+                    and current_answer.lower() not in placeholders
+                ):
+                    _append_qa_log(
+                        qa_log,
+                        question=s["label"],
+                        answer=current_answer,
+                        field_type="select",
+                        source="existing_value",
+                    )
                     continue
                 choice = _classify_linkedin_select(s["label"], s["options"], af, exp_map, cfg)
                 if not choice:
@@ -1077,16 +1772,38 @@ async def _apply_linkedin(page: Page, cfg: AppConfig, cover_note: str) -> dict[s
                     continue
                 try:
                     await modal.locator(f'[id="{s["id"]}"]').select_option(label=choice)
-                    qa_log.append({"question": s["label"][:120], "answer": choice, "type": "select"})
+                    _append_qa_log(
+                        qa_log,
+                        question=s["label"],
+                        answer=choice,
+                        field_type="select",
+                        source="profile_rule",
+                    )
                 except Exception as exc:
                     logger.warning("LinkedIn: failed to set select %r: %s", s["label"][:60], exc)
 
             if unanswered_required:
+                for unanswered in unanswered_required:
+                    unanswered_key = _normalize_form_question_key(unanswered)
+                    if not any(
+                        _normalize_form_question_key(entry.get("question"))
+                        == unanswered_key
+                        and entry.get("answer") is None
+                        for entry in qa_log
+                    ):
+                        _append_qa_log(
+                            qa_log,
+                            question=unanswered,
+                            answer=None,
+                            field_type="unknown",
+                            source="manual_required",
+                        )
                 question = unanswered_required[0][:160]
                 return {
                     "success": False,
                     "error": f"Required question needs manual answer: {question}",
                     "qa_log": qa_log,
+                    "unanswered_questions": list(dict.fromkeys(unanswered_required)),
                 }
 
             await page.wait_for_timeout(500)
@@ -1155,7 +1872,7 @@ async def _apply_linkedin(page: Page, cfg: AppConfig, cover_note: str) -> dict[s
             "qa_log": qa_log,
         }
     except Exception as exc:
-        return {"success": False, "error": str(exc)}
+        return {"success": False, "error": str(exc), "qa_log": qa_log}
 
 
 async def _naukri_login(page: Page, cfg: AppConfig) -> bool:
@@ -1194,8 +1911,64 @@ async def _naukri_login(page: Page, cfg: AppConfig) -> bool:
     return True
 
 
+async def _naukri_already_applied(page: Page) -> bool:
+    """Detect the visible terminal state Naukri renders after an application."""
+    try:
+        return bool(
+            await page.evaluate(r"""() => {
+                const visible = el => {
+                    const style = window.getComputedStyle(el);
+                    const rect = el.getBoundingClientRect();
+                    return style.visibility !== 'hidden'
+                        && style.display !== 'none'
+                        && rect.width > 0
+                        && rect.height > 0;
+                };
+                const clean = value => String(value || '')
+                    .replace(/\s+/g, ' ')
+                    .trim()
+                    .toLowerCase();
+                const appliedText = text =>
+                    /\b(?:you\s+(?:have\s+)?)?already\s+applied\b/.test(text)
+                    || /\bapplication\s+(?:was\s+)?already\s+(?:submitted|sent)\b/.test(text);
+
+                // Naukri may replace Apply with a disabled "Applied" control
+                // or show a short status beside the job-header actions.
+                const candidates = document.querySelectorAll(
+                    'button#apply-button, button.apply-button, '
+                    + 'button[disabled], [aria-disabled="true"], '
+                    + '[class*="applied" i], [class*="apply" i], '
+                    + '[id*="applied" i], [id*="apply" i], p, span'
+                );
+                for (const el of candidates) {
+                    if (!visible(el)) continue;
+                    const text = clean(el.innerText || el.textContent);
+                    if (!text || text.length > 180) continue;
+                    if (appliedText(text)) return true;
+                    if (
+                        /^(?:applied|application sent|application submitted)$/.test(text)
+                        && (
+                            el.matches('button, [aria-disabled="true"]')
+                            || el.matches('[class*="applied" i], [id*="applied" i]')
+                            || el.closest('[class*="apply" i], [id*="apply" i]')
+                        )
+                    ) return true;
+                }
+
+                // Some variants expose only a sentence in the job pane.
+                const body = clean(document.body?.innerText);
+                return /\byou\s+(?:have\s+)?already\s+applied\b/.test(body)
+                    || /\bapplication\s+(?:was\s+)?already\s+(?:submitted|sent)\b/.test(body);
+            }""")
+        )
+    except Exception:
+        return False
+
+
+@_audited_applyer
 async def _apply_naukri(page: Page, cfg: AppConfig, cover_note: str) -> dict[str, Any]:
     """Apply on Naukri.com."""
+    qa_log: list[dict[str, Any]] = []
     try:
         # Check if logged in — if "Login to apply" is visible, log in first
         login_btn = await page.query_selector("button#login-apply-button")
@@ -1206,6 +1979,17 @@ async def _apply_naukri(page: Page, cfg: AppConfig, cover_note: str) -> dict[str
             # Reload the job page after login
             await page.reload(wait_until="domcontentloaded")
             await page.wait_for_timeout(3000)
+
+        # Once an application exists Naukri removes/replaces the direct Apply
+        # button. Treat that as a confirmed terminal state, not a missing-
+        # button failure.
+        if await _naukri_already_applied(page):
+            return {
+                "success": True,
+                "already_applied": True,
+                "confirmation": "Already applied to this job on Naukri",
+                "qa_log": qa_log,
+            }
 
         # Check if this is an external-apply job — skip without clicking
         is_external = await page.evaluate('''() => {
@@ -1251,7 +2035,6 @@ async def _apply_naukri(page: Page, cfg: AppConfig, cover_note: str) -> dict[str
                 key=lambda kv: -len(kv[0]),
             )
         )
-        qa_log: list[dict[str, str]] = []
         answered = 0
 
         for step in range(15):
@@ -1260,7 +2043,12 @@ async def _apply_naukri(page: Page, cfg: AppConfig, cover_note: str) -> dict[str
             # Check if we're done — multiple success indicators
             text = (await page.inner_text("body")).lower()
             if "already applied" in text:
-                return {"success": True, "confirmation": "Already applied to this job on Naukri", "qa_log": qa_log}
+                return {
+                    "success": True,
+                    "already_applied": True,
+                    "confirmation": "Already applied to this job on Naukri",
+                    "qa_log": qa_log,
+                }
             if any(kw in text for kw in (
                 "application submitted", "applied successfully",
                 "thank you for applying",
@@ -1311,6 +2099,21 @@ async def _apply_naukri(page: Page, cfg: AppConfig, cover_note: str) -> dict[str
                     const q = config.question;
                     const af = config.af;
                     const expMap = config.expMap;
+                    const optionAliases = config.optionAliases || {};
+                    const normalizeOptionAnswer = value => String(value || '')
+                        .normalize('NFKC')
+                        .replace(/\s+/g, ' ')
+                        .trim()
+                        .toLowerCase();
+                    const optionAnswersMatch = (candidate, answer) => {
+                        const candidateKey = normalizeOptionAnswer(candidate);
+                        const answerKey = normalizeOptionAnswer(answer);
+                        if (!candidateKey || !answerKey) return false;
+                        if (candidateKey === answerKey) return true;
+                        const candidateAlias = optionAliases[candidateKey];
+                        const answerAlias = optionAliases[answerKey];
+                        return Boolean(candidateAlias && candidateAlias === answerAlias);
+                    };
                     const radios = document.querySelectorAll('input[type="radio"]');
                     const options = [];
                     radios.forEach(r => {
@@ -1363,6 +2166,28 @@ async def _apply_naukri(page: Page, cfg: AppConfig, cover_note: str) -> dict[str
                     }
 
                     let chosen = null;
+                    const reviewedAnswer = String(
+                        config.reviewedAnswer || ''
+                    ).trim();
+                    if (reviewedAnswer) {
+                        const reviewedOption = options.find(option =>
+                            optionAnswersMatch(option.label, reviewedAnswer)
+                        );
+                        if (reviewedOption) {
+                            reviewedOption.el.click();
+                            return {
+                                ok: true,
+                                label: reviewedOption.label,
+                                source: 'reviewed_answer',
+                            };
+                        }
+                        return {
+                            ok: false,
+                            unknown: true,
+                            label: null,
+                            source: 'reviewed_answer_incompatible',
+                        };
+                    }
 
                     if (/notice/.test(q) && /negotia/.test(q)) {
                         // "Is your notice period negotiable?" (yes/no) vs.
@@ -1475,15 +2300,35 @@ async def _apply_naukri(page: Page, cfg: AppConfig, cover_note: str) -> dict[str
                     }
                     if (chosen) { chosen.el.click(); return {ok: true, label: chosen.label}; }
                     return {ok: false, unknown: true, label: null};
-                }""", {"question": question, "af": af, "expMap": exp_map})
+                }""", {
+                    "question": question,
+                    "af": af,
+                    "expMap": exp_map,
+                    "reviewedAnswer": _reviewed_form_answer(cfg, question),
+                    "optionAliases": dict(_SAFE_OPTION_ANSWER_ALIASES),
+                })
                 if chosen and chosen.get("ok"):
                     answered += 1
-                    qa_log.append({"question": question[:120], "answer": chosen.get("label", ""), "type": "radio"})
+                    _append_qa_log(
+                        qa_log,
+                        question=question,
+                        answer=chosen.get("label", ""),
+                        field_type="radio",
+                        source=chosen.get("source") or "profile_rule",
+                    )
                 elif chosen and chosen.get("unknown"):
+                    _append_qa_log(
+                        qa_log,
+                        question=question,
+                        answer=None,
+                        field_type="radio",
+                        source=chosen.get("source") or "manual_required",
+                    )
                     return {
                         "success": False,
                         "error": f"Required question needs manual answer: {question[:160]}",
                         "qa_log": qa_log,
+                        "unanswered_questions": [question[:500]],
                     }
 
             # === 2) CONTENTEDITABLE DIV (Naukri chatbot text input) ===
@@ -1493,11 +2338,14 @@ async def _apply_naukri(page: Page, cfg: AppConfig, cover_note: str) -> dict[str
             }""")
 
             if has_contenteditable:
-                value = ""
+                reviewed_answer = _reviewed_form_answer(cfg, question)
+                value = reviewed_answer or ""
                 import re as _re
                 # ORDER MATTERS: Check specific data fields BEFORE generic yes/no patterns.
                 # CTC questions
-                if "current" in question and "ctc" in question:
+                if reviewed_answer is not None:
+                    pass
+                elif "current" in question and "ctc" in question:
                     value = af.get("current_ctc", "")
                 elif "expected" in question and "ctc" in question:
                     value = af.get("expected_ctc", "")
@@ -1580,17 +2428,33 @@ async def _apply_naukri(page: Page, cfg: AppConfig, cover_note: str) -> dict[str
                     elif work_preference == "remote":
                         value = "No"
                 else:
+                    _append_qa_log(
+                        qa_log,
+                        question=question,
+                        answer=None,
+                        field_type="text",
+                        source="manual_required",
+                    )
                     return {
                         "success": False,
                         "error": f"Required question needs manual answer: {question[:160]}",
                         "qa_log": qa_log,
+                        "unanswered_questions": [question[:500]],
                     }
 
                 if not str(value).strip():
+                    _append_qa_log(
+                        qa_log,
+                        question=question,
+                        answer=None,
+                        field_type="text",
+                        source="missing_profile_value",
+                    )
                     return {
                         "success": False,
                         "error": f"Required question needs manual answer: {question[:160]}",
                         "qa_log": qa_log,
+                        "unanswered_questions": [question[:500]],
                     }
 
                 if value:
@@ -1608,12 +2472,22 @@ async def _apply_naukri(page: Page, cfg: AppConfig, cover_note: str) -> dict[str
                         await page.keyboard.type(str(value), delay=50)
                         await page.wait_for_timeout(500)
                         answered += 1
-                        qa_log.append({"question": question[:120], "answer": str(value), "type": "text"})
+                        _append_qa_log(
+                            qa_log,
+                            question=question,
+                            answer=value,
+                            field_type="text",
+                            source=(
+                                "reviewed_answer"
+                                if reviewed_answer is not None
+                                else "profile_rule"
+                            ),
+                        )
                         logger.info("Chatbot: typed '%s' for Q: %s", value, question[:40])
 
             # === 3) STANDARD TEXT INPUTS (fallback for non-chatbot forms) ===
             elif not has_radios:
-                await _autofill_fields(page, cfg)
+                await _autofill_fields(page, cfg, qa_log)
 
             # === 4) RESUME UPLOAD — only when question asks for it ===
             if cfg.resume_exists and any(w in question for w in ("resume", "cv", "upload", "attach")):
@@ -1662,7 +2536,12 @@ async def _apply_naukri(page: Page, cfg: AppConfig, cover_note: str) -> dict[str
         # Final check
         text = (await page.inner_text("body")).lower()
         if "already applied" in text:
-            return {"success": True, "confirmation": "Already applied to this job on Naukri", "qa_log": qa_log}
+            return {
+                "success": True,
+                "already_applied": True,
+                "confirmation": "Already applied to this job on Naukri",
+                "qa_log": qa_log,
+            }
         if "application submitted" in text or "applied successfully" in text:
             return {"success": True, "confirmation": f"Naukri applied (answered {answered} questions)", "qa_log": qa_log}
 
@@ -1672,7 +2551,7 @@ async def _apply_naukri(page: Page, cfg: AppConfig, cover_note: str) -> dict[str
             "qa_log": qa_log,
         }
     except Exception as exc:
-        return {"success": False, "error": str(exc)}
+        return {"success": False, "error": str(exc), "qa_log": qa_log}
 
 
 async def _element_destination_url(page: Page, element: Any) -> str:
@@ -1709,11 +2588,14 @@ async def _manual_external_result(page: Page, element: Any, platform: str) -> di
         "manual_required": True,
         "external_url": destination,
         "error": f"External {platform} application saved for manual review",
+        "qa_log": [],
     }
 
 
+@_audited_applyer
 async def _apply_wellfound(page: Page, cfg: AppConfig, cover_note: str) -> dict[str, Any]:
     """Apply on Wellfound."""
+    qa_log: list[dict[str, Any]] = []
     try:
         apply_btn = await page.query_selector(
             "button[data-test='apply-button'], button[class*='apply'], a[class*='apply']"
@@ -1724,6 +2606,8 @@ async def _apply_wellfound(page: Page, cfg: AppConfig, cover_note: str) -> dict[
         await apply_btn.click()
         await page.wait_for_timeout(2000)
 
+        await _autofill_fields(page, cfg, qa_log)
+
         # Cover note
         if cover_note:
             textarea = await page.query_selector(
@@ -1731,6 +2615,13 @@ async def _apply_wellfound(page: Page, cfg: AppConfig, cover_note: str) -> dict[
             )
             if textarea:
                 await textarea.fill(cover_note)
+                _append_qa_log(
+                    qa_log,
+                    question="Cover note",
+                    answer=cover_note,
+                    field_type="textarea",
+                    source="generated_cover_note",
+                )
 
         # Upload resume
         file_input = await page.query_selector("input[type='file']")
@@ -1748,14 +2639,24 @@ async def _apply_wellfound(page: Page, cfg: AppConfig, cover_note: str) -> dict[
 
         text = (await page.inner_text("body")).lower()
         if "application submitted" in text or "successfully applied" in text or "already applied" in text:
-            return {"success": True, "confirmation": "Wellfound application submitted"}
-        return {"success": False, "error": "Wellfound flow ended without confirmation"}
+            return {
+                "success": True,
+                "confirmation": "Wellfound application submitted",
+                "qa_log": qa_log,
+            }
+        return {
+            "success": False,
+            "error": "Wellfound flow ended without confirmation",
+            "qa_log": qa_log,
+        }
     except Exception as exc:
-        return {"success": False, "error": str(exc)}
+        return {"success": False, "error": str(exc), "qa_log": qa_log}
 
 
+@_audited_applyer
 async def _apply_indeed(page: Page, cfg: AppConfig, cover_note: str) -> dict[str, Any]:
     """Apply on Indeed."""
+    qa_log: list[dict[str, Any]] = []
     try:
         apply_btn = await page.query_selector(
             "button#indeedApplyButton, button[class*='apply'], a[class*='apply']"
@@ -1781,6 +2682,13 @@ async def _apply_indeed(page: Page, cfg: AppConfig, cover_note: str) -> dict[str
             current = await name_input.input_value()
             if not current.strip():
                 await name_input.fill(cfg.name)
+                _append_qa_log(
+                    qa_log,
+                    question="Full name",
+                    answer=cfg.name,
+                    field_type="text",
+                    source="profile_identity",
+                )
 
         # Fill email
         email_input = await page.query_selector("input[name*='email'], input[type='email']")
@@ -1788,6 +2696,13 @@ async def _apply_indeed(page: Page, cfg: AppConfig, cover_note: str) -> dict[str
             current = await email_input.input_value()
             if not current.strip():
                 await email_input.fill(cfg.email)
+                _append_qa_log(
+                    qa_log,
+                    question="Email address",
+                    answer=cfg.email,
+                    field_type="email",
+                    source="profile_identity",
+                )
 
         # Fill phone
         phone_input = await page.query_selector("input[name*='phone'], input[id*='phone']")
@@ -1795,6 +2710,15 @@ async def _apply_indeed(page: Page, cfg: AppConfig, cover_note: str) -> dict[str
             current = await phone_input.input_value()
             if not current.strip():
                 await phone_input.fill(cfg.phone)
+                _append_qa_log(
+                    qa_log,
+                    question="Phone number",
+                    answer=cfg.phone,
+                    field_type="tel",
+                    source="profile_identity",
+                )
+
+        await _autofill_fields(page, cfg, qa_log)
 
         # Upload resume
         file_input = await page.query_selector("input[type='file']")
@@ -1810,23 +2734,300 @@ async def _apply_indeed(page: Page, cfg: AppConfig, cover_note: str) -> dict[str
             if cont_btn:
                 await cont_btn.click()
                 await page.wait_for_timeout(1500)
+                await _autofill_fields(page, cfg, qa_log)
                 text = (await page.inner_text("body")).lower()
                 if any(phrase in text for phrase in (
                     "application submitted", "application has been submitted",
                     "successfully applied", "your application was sent",
                     "already applied",
                 )):
-                    return {"success": True, "confirmation": "Indeed application submitted"}
+                    return {
+                        "success": True,
+                        "confirmation": "Indeed application submitted",
+                        "qa_log": qa_log,
+                    }
             else:
                 break
 
-        return {"success": False, "error": "Indeed flow ended without confirmation"}
+        return {
+            "success": False,
+            "error": "Indeed flow ended without confirmation",
+            "qa_log": qa_log,
+        }
     except Exception as exc:
-        return {"success": False, "error": str(exc)}
+        return {"success": False, "error": str(exc), "qa_log": qa_log}
 
 
+def _hirist_ctc_value(value: Any) -> str:
+    """Format a configured CTC value without inventing a unit."""
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    return raw if re.search(r"[a-z]", raw, re.IGNORECASE) else f"{raw} LPA"
+
+
+def _hirist_experience_value(value: Any) -> str:
+    """Render decimal years as a recruiter-friendly years/months answer."""
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    try:
+        total_months = max(0, round(float(raw) * 12))
+    except ValueError:
+        return raw
+    years, months = divmod(total_months, 12)
+    parts: list[str] = []
+    if years:
+        parts.append(f"{years} year{'s' if years != 1 else ''}")
+    if months:
+        parts.append(f"{months} month{'s' if months != 1 else ''}")
+    return " ".join(parts) or "0 years"
+
+
+def _hirist_text_answer(question: str, cfg: AppConfig) -> str | None:
+    """Return a truthful saved-profile answer for one Hirist question."""
+    q = re.sub(r"\s+", " ", str(question or "")).strip().lower()
+    af = cfg.autofill or {}
+
+    combined_ctc = (
+        ("cctc" in q and "ectc" in q)
+        or ("current" in q and "expected" in q and "ctc" in q)
+    )
+    if combined_ctc:
+        current = _hirist_ctc_value(af.get("current_ctc"))
+        expected = str(af.get("expected_ctc_note", "")).strip()
+        expected = expected or _hirist_ctc_value(af.get("expected_ctc"))
+        if current and expected:
+            return f"Current CTC: {current}; Expected CTC: {expected}"
+        return None
+    if "cctc" in q:
+        return _hirist_ctc_value(af.get("current_ctc")) or None
+    if "ectc" in q:
+        expected = str(af.get("expected_ctc_note", "")).strip()
+        return expected or _hirist_ctc_value(af.get("expected_ctc")) or None
+
+    if "notice" in q and re.search(r"last working day|\blwd\b", q):
+        notice = str(af.get("notice_period", "")).strip()
+        last_working_day = str(af.get("last_working_day", "")).strip()
+        if notice and last_working_day:
+            return f"{notice} ({last_working_day})"
+        return notice or last_working_day or None
+
+    if re.search(r"\btotal\s+(?:work\s+|professional\s+)?experience\b", q):
+        return _hirist_experience_value(af.get("total_experience")) or None
+
+    exp_map = dict(
+        sorted(
+            ((str(k).lower(), v) for k, v in af.get("experience", {}).items()),
+            key=lambda item: -len(item[0]),
+        )
+    )
+    answer = _classify_linkedin_text_answer(q, af, exp_map, cfg)
+    return str(answer).strip() if answer is not None and str(answer).strip() else None
+
+
+async def _fill_hirist_mandatory_questions(
+    page: Page,
+    cfg: AppConfig,
+    qa_log: list[dict[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Fill visible Hirist text questions and report unknown required ones.
+
+    Hirist currently renders question text outside the textarea itself, often
+    without a useful ``name`` or ``aria-label``. The DOM scan chooses the
+    nearest small ancestor containing the question and assigns a temporary
+    marker so Playwright can fill the exact field. Unknown factual questions
+    are returned for manual review and are never guessed.
+    """
+    fields = await page.evaluate(
+        r"""() => {
+            const visible = (el) => {
+                const style = window.getComputedStyle(el);
+                const rect = el.getBoundingClientRect();
+                return style.visibility !== 'hidden' && style.display !== 'none'
+                    && rect.width > 0 && rect.height > 0;
+            };
+            const clean = (value) => String(value || '').replace(/\s+/g, ' ').trim();
+            const questionFor = (el) => {
+                let label = clean(el.getAttribute('aria-label'));
+                if (!label && el.id) {
+                    const explicit = document.querySelector('label[for="' + CSS.escape(el.id) + '"]');
+                    if (explicit) label = clean(explicit.innerText || explicit.textContent);
+                }
+                if (label) return label;
+                let node = el.parentElement;
+                let fallback = '';
+                for (let depth = 0; node && depth < 7; depth += 1, node = node.parentElement) {
+                    const text = clean(node.innerText || node.textContent);
+                    if (!text || text.length > 900) continue;
+                    fallback = text;
+                    if (text.includes('?') || text.includes('*')) return text;
+                }
+                return fallback;
+            };
+            const selector = [
+                'textarea',
+                'input[type="text"]',
+                'input[type="number"]',
+                'input[type="email"]',
+                'input[type="tel"]',
+                'input:not([type])',
+                '[contenteditable="true"]',
+            ].join(',');
+            return Array.from(document.querySelectorAll(selector))
+                .filter(el => {
+                    if (!visible(el)) return false;
+                    const secretHint = [el.type, el.autocomplete, el.name, el.id]
+                        .map(value => String(value || '')).join(' ');
+                    return !/\b(?:password|otp|passcode|secret|captcha)\b|(?:verification|authentication)[-_\s]*code|one[-_\s]*time[-_\s]*code/i.test(secretHint);
+                })
+                .map((el, index) => {
+                    const marker = String(index);
+                    el.setAttribute('data-applypilot-hirist-field', marker);
+                    const question = questionFor(el);
+                    return {
+                        marker,
+                        question,
+                        value: clean(el.value || el.textContent),
+                        type: el.tagName === 'TEXTAREA'
+                            ? 'textarea'
+                            : (el.type || (el.isContentEditable ? 'contenteditable' : 'text')),
+                        required: Boolean(
+                            el.required
+                            || el.getAttribute('aria-required') === 'true'
+                            || /\*/.test(question)
+                            || /mandatory\s+question/i.test(question)
+                        ),
+                    };
+                })
+                .filter(field => field.required || field.question.includes('?'));
+        }"""
+    )
+    if qa_log is None:
+        qa_log = []
+    unanswered: list[str] = []
+    for field in fields:
+        question = re.sub(
+            r"\b(?:enter your answer|\d+\s*characters?\s*left)\b",
+            " ",
+            str(field.get("question") or ""),
+            flags=re.IGNORECASE,
+        )
+        question = re.sub(r"\s+", " ", question).strip()
+        if _SENSITIVE_FORM_QUESTION.search(question):
+            continue
+        reviewed_answer = _reviewed_form_answer(cfg, question)
+        if reviewed_answer is not None:
+            locator = page.locator(
+                f'[data-applypilot-hirist-field="{field["marker"]}"]'
+            )
+            try:
+                if str(field.get("value") or "").strip() != reviewed_answer:
+                    await locator.fill(reviewed_answer)
+                _append_qa_log(
+                    qa_log,
+                    question=question,
+                    answer=reviewed_answer,
+                    field_type=field.get("type") or "text",
+                    source="reviewed_answer",
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Hirist: failed to reuse reviewed answer for %r: %s",
+                    question,
+                    exc,
+                )
+                unanswered.append(question or "Unlabelled mandatory question")
+            continue
+        if field.get("value"):
+            _append_qa_log(
+                qa_log,
+                question=question,
+                answer=field["value"],
+                field_type=field.get("type") or "text",
+                source="existing_value",
+            )
+            continue
+        answer = _hirist_text_answer(question, cfg)
+        if not answer:
+            if field.get("required"):
+                unanswered.append(question or "Unlabelled mandatory question")
+            continue
+        locator = page.locator(
+            f'[data-applypilot-hirist-field="{field["marker"]}"]'
+        )
+        try:
+            await locator.fill(answer)
+            _append_qa_log(
+                qa_log,
+                question=question,
+                answer=answer,
+                field_type="text",
+                source="profile_rule",
+            )
+        except Exception as exc:
+            logger.warning("Hirist: failed to fill %r: %s", question, exc)
+            if field.get("required"):
+                unanswered.append(question or "Unlabelled mandatory question")
+
+    # Preserve order while preventing duplicate labels from noisy containers.
+    unanswered = list(dict.fromkeys(unanswered))
+    for question in unanswered:
+        _append_qa_log(
+            qa_log,
+            question=question,
+            answer=None,
+            field_type="text",
+            source="manual_required",
+        )
+    return qa_log, unanswered
+
+
+async def _hirist_confirmation_detected(page: Page) -> bool:
+    """Return true only for explicit Hirist submission evidence."""
+    text = (await page.inner_text("body")).lower()
+    if any(
+        phrase in text
+        for phrase in (
+            "application submitted",
+            "successfully applied",
+            "already applied",
+            "application has been submitted",
+        )
+    ):
+        return True
+    applied = page.get_by_role(
+        "button",
+        name=re.compile(r"^\s*Applied\s*$", re.IGNORECASE),
+    )
+    if await applied.count() > 0:
+        return await applied.first.is_visible()
+    return bool(await page.query_selector("[data-track='applied-job']"))
+
+
+async def _hirist_submit_control(page: Page):
+    """Find the visible application-form submit, never a header/search form."""
+    candidates = page.locator("button[type='submit'], button.submit")
+    for index in range(await candidates.count()):
+        candidate = candidates.nth(index)
+        if not await candidate.is_visible() or not await candidate.is_enabled():
+            continue
+        text = (await candidate.inner_text()).strip()
+        aria_label = str(await candidate.get_attribute("aria-label") or "").strip()
+        label = text or aria_label
+        if re.fullmatch(
+            r"(?:submit|submit application|send application|apply now)",
+            label,
+            flags=re.IGNORECASE,
+        ):
+            return candidate
+    return None
+
+
+@_audited_applyer
 async def _apply_hirist(page: Page, cfg: AppConfig, cover_note: str) -> dict[str, Any]:
     """Apply on Hirist.tech."""
+    qa_log: list[dict[str, Any]] = []
     try:
         external_link = await page.query_selector(
             "a[data-track='apply-job'][href], a:has-text('Apply on company')"
@@ -1834,14 +3035,43 @@ async def _apply_hirist(page: Page, cfg: AppConfig, cover_note: str) -> dict[str
         if external_link:
             return await _manual_external_result(page, external_link, "Hirist")
 
-        apply_btn = await page.query_selector(
-            "button[data-track='apply-job'], button:has-text('Apply')"
-        )
+        apply_btn = await page.query_selector("button[data-track='apply-job']")
+        if not apply_btn:
+            exact_apply = page.get_by_role(
+                "button",
+                name=re.compile(r"^\s*Apply\s*$", re.IGNORECASE),
+            )
+            if await exact_apply.count() > 0:
+                apply_btn = exact_apply.first
         if not apply_btn:
             return {"success": False, "error": "Apply button not found on Hirist"}
 
         await apply_btn.click()
         await page.wait_for_timeout(2000)
+
+        # Some Hirist listings are true one-click applications. Check for
+        # explicit evidence before assuming a questionnaire must exist.
+        if await _hirist_confirmation_detected(page):
+            return {
+                "success": True,
+                "confirmation": "Hirist application submitted",
+                "qa_log": [],
+            }
+
+        qa_log, unanswered = await _fill_hirist_mandatory_questions(
+            page, cfg, qa_log
+        )
+        if unanswered:
+            questions = "; ".join(unanswered[:5])
+            return {
+                "success": False,
+                "manual_required": True,
+                "external_url": page.url,
+                "reason": f"Hirist requires manual answers: {questions}",
+                "error": f"Hirist requires manual answers: {questions}",
+                "unanswered_questions": unanswered,
+                "qa_log": qa_log,
+            }
 
         # Upload resume
         file_input = await page.query_selector("input[type='file']")
@@ -1850,29 +3080,38 @@ async def _apply_hirist(page: Page, cfg: AppConfig, cover_note: str) -> dict[str
             await page.wait_for_timeout(1000)
 
         # Submit
-        submit_btn = await page.query_selector("button[type='submit'], button.submit")
-        if submit_btn:
-            await submit_btn.click()
-            await page.wait_for_timeout(2000)
+        submit_btn = await _hirist_submit_control(page)
+        if not submit_btn:
+            return {
+                "success": False,
+                "manual_required": True,
+                "external_url": page.url,
+                "reason": "Hirist application form has no supported Submit button",
+                "error": "Hirist application form has no supported Submit button",
+                "qa_log": qa_log,
+            }
+        await submit_btn.click()
+        await page.wait_for_timeout(3000)
 
-        text = (await page.inner_text("body")).lower()
-        if any(phrase in text for phrase in (
-            "application submitted", "successfully applied", "already applied",
-            "application has been submitted",
-        )):
-            return {"success": True, "confirmation": "Hirist application submitted"}
-        applied_button = await page.query_selector(
-            "button:has-text('Applied'), [data-track='applied-job']"
-        )
-        if applied_button:
-            return {"success": True, "confirmation": "Hirist application submitted"}
-        return {"success": False, "error": "Hirist flow ended without confirmation"}
+        if await _hirist_confirmation_detected(page):
+            return {
+                "success": True,
+                "confirmation": "Hirist application submitted",
+                "qa_log": qa_log,
+            }
+        return {
+            "success": False,
+            "error": "Hirist form remained open after Submit; no confirmation was detected",
+            "qa_log": qa_log,
+        }
     except Exception as exc:
-        return {"success": False, "error": str(exc)}
+        return {"success": False, "error": str(exc), "qa_log": qa_log}
 
 
+@_audited_applyer
 async def _apply_glassdoor(page: Page, cfg: AppConfig, cover_note: str) -> dict[str, Any]:
     """Apply on Glassdoor."""
+    qa_log: list[dict[str, Any]] = []
     try:
         # Glassdoor has "Easy Apply" and "Apply on employer site"
         # Only do Easy Apply
@@ -1899,7 +3138,7 @@ async def _apply_glassdoor(page: Page, cfg: AppConfig, cover_note: str) -> dict[
         await page.wait_for_timeout(3000)
 
         # Auto-fill form fields
-        filled = await _autofill_fields(page, cfg)
+        filled = await _autofill_fields(page, cfg, qa_log)
 
         # Upload resume if prompted
         if cfg.resume_exists:
@@ -1912,9 +3151,13 @@ async def _apply_glassdoor(page: Page, cfg: AppConfig, cover_note: str) -> dict[
                 "application submitted", "application has been submitted",
                 "successfully applied", "your application was sent", "already applied",
             )):
-                return {"success": True, "confirmation": "Glassdoor Easy Apply submitted"}
+                return {
+                    "success": True,
+                    "confirmation": "Glassdoor Easy Apply submitted",
+                    "qa_log": qa_log,
+                }
 
-            await _autofill_fields(page, cfg)
+            await _autofill_fields(page, cfg, qa_log)
             if cfg.resume_exists:
                 await _upload_resume(page, cfg.resume_path)
 
@@ -1931,13 +3174,16 @@ async def _apply_glassdoor(page: Page, cfg: AppConfig, cover_note: str) -> dict[
         return {
             "success": False,
             "error": f"Glassdoor flow ended without confirmation (autofilled {filled} fields)",
+            "qa_log": qa_log,
         }
     except Exception as exc:
-        return {"success": False, "error": str(exc)}
+        return {"success": False, "error": str(exc), "qa_log": qa_log}
 
 
+@_audited_applyer
 async def _apply_instahyre(page: Page, cfg: AppConfig, cover_note: str) -> dict[str, Any]:
     """Apply on Instahyre — mostly one-click 'Apply' or 'Interested'."""
+    qa_log: list[dict[str, Any]] = []
     try:
         apply_btn = await page.query_selector(
             "button:has-text('Apply'), button:has-text('Interested'), "
@@ -1960,7 +3206,7 @@ async def _apply_instahyre(page: Page, cfg: AppConfig, cover_note: str) -> dict[
         await page.wait_for_timeout(3000)
 
         # Auto-fill any form that appears
-        filled = await _autofill_fields(page, cfg)
+        filled = await _autofill_fields(page, cfg, qa_log)
 
         # Upload resume if prompted
         if cfg.resume_exists:
@@ -1975,7 +3221,7 @@ async def _apply_instahyre(page: Page, cfg: AppConfig, cover_note: str) -> dict[
             if submit and await submit.is_visible():
                 await submit.click()
                 await page.wait_for_timeout(2000)
-                await _autofill_fields(page, cfg)
+                await _autofill_fields(page, cfg, qa_log)
             else:
                 break
 
@@ -1984,24 +3230,35 @@ async def _apply_instahyre(page: Page, cfg: AppConfig, cover_note: str) -> dict[
             "successfully applied", "application submitted", "application sent",
             "already applied", "interest sent", "profile shared",
         )):
-            return {"success": True, "confirmation": "Instahyre application submitted"}
+            return {
+                "success": True,
+                "confirmation": "Instahyre application submitted",
+                "qa_log": qa_log,
+            }
 
         applied_button = await page.query_selector(
             "button:disabled:has-text('Applied'), button:disabled:has-text('Interested')"
         )
         if applied_button:
-            return {"success": True, "confirmation": "Instahyre application submitted"}
+            return {
+                "success": True,
+                "confirmation": "Instahyre application submitted",
+                "qa_log": qa_log,
+            }
 
         return {
             "success": False,
             "error": f"Instahyre flow ended without confirmation (autofilled {filled} fields)",
+            "qa_log": qa_log,
         }
     except Exception as exc:
-        return {"success": False, "error": str(exc)}
+        return {"success": False, "error": str(exc), "qa_log": qa_log}
 
 
+@_audited_applyer
 async def _apply_cutshort(page: Page, cfg: AppConfig, cover_note: str) -> dict[str, Any]:
     """Apply on Cutshort — one-click 'Apply' with optional questions."""
+    qa_log: list[dict[str, Any]] = []
     try:
         apply_btn = await page.query_selector(
             "button:has-text('Apply'), button[class*='apply'], "
@@ -2023,7 +3280,7 @@ async def _apply_cutshort(page: Page, cfg: AppConfig, cover_note: str) -> dict[s
         await page.wait_for_timeout(3000)
 
         # Auto-fill any form that appears
-        filled = await _autofill_fields(page, cfg)
+        filled = await _autofill_fields(page, cfg, qa_log)
 
         # Upload resume if prompted
         if cfg.resume_exists:
@@ -2036,9 +3293,13 @@ async def _apply_cutshort(page: Page, cfg: AppConfig, cover_note: str) -> dict[s
                 "application submitted", "application has been submitted",
                 "successfully applied", "application sent", "already applied",
             )):
-                return {"success": True, "confirmation": "Cutshort application submitted"}
+                return {
+                    "success": True,
+                    "confirmation": "Cutshort application submitted",
+                    "qa_log": qa_log,
+                }
 
-            await _autofill_fields(page, cfg)
+            await _autofill_fields(page, cfg, qa_log)
             if cfg.resume_exists:
                 await _upload_resume(page, cfg.resume_path)
 
@@ -2057,20 +3318,29 @@ async def _apply_cutshort(page: Page, cfg: AppConfig, cover_note: str) -> dict[s
             "successfully applied", "application submitted", "application sent",
             "already applied", "interest sent",
         )):
-            return {"success": True, "confirmation": "Cutshort application submitted"}
+            return {
+                "success": True,
+                "confirmation": "Cutshort application submitted",
+                "qa_log": qa_log,
+            }
 
         applied_button = await page.query_selector(
             "button:disabled:has-text('Applied'), button:disabled:has-text('Interested')"
         )
         if applied_button:
-            return {"success": True, "confirmation": "Cutshort application submitted"}
+            return {
+                "success": True,
+                "confirmation": "Cutshort application submitted",
+                "qa_log": qa_log,
+            }
 
         return {
             "success": False,
             "error": f"Cutshort flow ended without confirmation (autofilled {filled} fields)",
+            "qa_log": qa_log,
         }
     except Exception as exc:
-        return {"success": False, "error": str(exc)}
+        return {"success": False, "error": str(exc), "qa_log": qa_log}
 
 
 PLATFORM_APPLYERS = {
@@ -2103,13 +3373,18 @@ async def apply_job(
     """
     platform = platform.lower().strip()
     if platform not in PLATFORM_APPLYERS:
-        return {"success": False, "error": f"Unsupported platform: {platform}"}
+        return {
+            "success": False,
+            "error": f"Unsupported platform: {platform}",
+            "qa_log": [],
+        }
 
     cfg = load_config()
     if not cfg.resume_exists:
         return {
             "success": False,
             "error": "Resume file not found. Set 'resume_path' in ~/.job-apply-mcp/config.json",
+            "qa_log": [],
         }
 
     async with async_playwright() as pw:
@@ -2156,10 +3431,11 @@ async def apply_job(
                     "Please run save_session to log in manually, then retry."
                 ),
                 "captcha": True,
+                "qa_log": [],
             }
 
         applyer = PLATFORM_APPLYERS[platform]
-        result = await applyer(page, cfg, cover_note)
+        result = _finalize_apply_result(await applyer(page, cfg, cover_note))
 
         # Save cookies after apply (non-LinkedIn only)
         if not is_persistent:
@@ -2204,43 +3480,114 @@ async def _apply_in_tab(
     platform: str,
     cfg: AppConfig,
     cover_note: str = "",
+    *,
+    preview_callback: Callable[[bytes], Awaitable[None] | None] | None = None,
 ) -> dict[str, Any]:
     """Apply to a single job using a new tab in an existing browser context."""
     page = await context.new_page()
+    preview_task: asyncio.Task[None] | None = None
     try:
         # Navigate directly to the job posting for all platforms, including
         # LinkedIn — confirmed reliable via live testing (see apply_job).
         await page.goto(job_url, wait_until="domcontentloaded", timeout=25_000)
+        if preview_callback is not None:
+            preview_task = asyncio.create_task(
+                _capture_preview_loop(page, preview_callback)
+            )
         await page.wait_for_timeout(2000 if platform != "linkedin" else 3000)
 
         if await _detect_captcha(page):
-            return {"success": False, "error": "CAPTCHA detected", "captcha": True}
+            return {
+                "success": False,
+                "error": "CAPTCHA detected",
+                "captcha": True,
+                "qa_log": [],
+            }
 
         applyer = PLATFORM_APPLYERS.get(platform)
         if not applyer:
-            return {"success": False, "error": f"Unsupported platform: {platform}"}
+            return {
+                "success": False,
+                "error": f"Unsupported platform: {platform}",
+                "qa_log": [],
+            }
 
-        return await applyer(page, cfg, cover_note)
+        result = _finalize_apply_result(await applyer(page, cfg, cover_note))
+        if preview_callback is not None:
+            await _emit_preview_frame(page, preview_callback)
+        return result
     except Exception as exc:
-        return {"success": False, "error": str(exc)}
+        return {"success": False, "error": str(exc), "qa_log": []}
     finally:
+        if preview_task is not None:
+            preview_task.cancel()
+            try:
+                await preview_task
+            except asyncio.CancelledError:
+                pass
         await page.close()
+
+
+def _preview_interval_seconds() -> float:
+    raw = os.getenv("JOB_APPLY_PREVIEW_INTERVAL_SECONDS", "1.0")
+    try:
+        return min(5.0, max(0.5, float(raw)))
+    except ValueError:
+        return 1.0
+
+
+async def _emit_preview_frame(
+    page: Page,
+    callback: Callable[[bytes], Awaitable[None] | None],
+) -> None:
+    """Capture one viewport frame without affecting the application flow."""
+    try:
+        frame = await page.screenshot(
+            type="jpeg",
+            quality=55,
+            full_page=False,
+            animations="disabled",
+            caret="hide",
+            timeout=5_000,
+        )
+        result = callback(frame)
+        if inspect.isawaitable(result):
+            await result
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.debug("Could not update live application preview", exc_info=True)
+
+
+async def _capture_preview_loop(
+    page: Page,
+    callback: Callable[[bytes], Awaitable[None] | None],
+) -> None:
+    while True:
+        await _emit_preview_frame(page, callback)
+        await asyncio.sleep(_preview_interval_seconds())
 
 
 async def bulk_apply(
     jobs: list[dict[str, Any]],
     max_applications: int = 10,
     dry_run: bool = True,
-    max_per_company: int | None = 2,
+    max_per_company: int | None = 10,
     company_window_days: int = 1,
+    form_answer_rules: dict[str, str] | None = None,
     resume_path: str | None = None,
     headless: bool | None = None,
+    progress_callback: Callable[[dict[str, Any]], Awaitable[None] | None]
+    | None = None,
+    preview_callback: Callable[
+        [bytes, dict[str, Any]], Awaitable[None] | None
+    ] | None = None,
 ) -> dict[str, Any]:
     """
     Apply to multiple jobs using a SINGLE browser session for speed.
     Delay between applications is 5-15 seconds.
 
-    *max_per_company* caps how many roles go to one company (default 2).
+    *max_per_company* caps how many roles go to one company (default 10).
     Staffing firms repost near-identical roles under separate URLs, so
     without a cap one recruiter can receive several applications, which
     reads as spam. The count is seeded from applications already recorded
@@ -2323,6 +3670,13 @@ async def bulk_apply(
         pass
     else:
         cfg = load_config()
+        if form_answer_rules:
+            cfg.autofill = dict(cfg.autofill or {})
+            cfg.autofill["_reviewed_form_answers"] = {
+                str(question): str(answer)
+                for question, answer in form_answer_rules.items()
+                if str(question).strip() and str(answer).strip()
+            }
         # Web batches select a versioned resume from the database. Override
         # this in-memory config instance only; never rewrite config.json.
         if resume_path:
@@ -2338,17 +3692,68 @@ async def bulk_apply(
         # Split jobs: LinkedIn (persistent profile) vs others (shared context)
         linkedin_jobs = [j for j in to_apply if j.get("platform") == "linkedin"]
         other_jobs = [j for j in to_apply if j.get("platform") != "linkedin"]
+        started_count = 0
 
         async def _process_job(context, job, idx, total):
+            nonlocal started_count
             url = job["apply_url"]
             plat = job["platform"]
             title = job.get("title", "Unknown")
             company = job.get("company", "Unknown")
-            logger.info("[%d/%d] Applying: %s @ %s", idx + 1, total, title, company)
-
-            result = await _apply_in_tab(
-                context, url, plat, cfg, job.get("cover_note", ""),
+            started_count += 1
+            position = started_count
+            overall_total = len(to_apply)
+            logger.info(
+                "[%d/%d] Applying: %s @ %s",
+                position,
+                overall_total,
+                title,
+                company,
             )
+
+            progress = {
+                "job_match_id": job.get("job_match_id") or job.get("id"),
+                "platform": plat,
+                "title": title,
+                "company": company,
+                "location": job.get("location"),
+                "apply_url": url,
+                "position": position,
+                "total": overall_total,
+            }
+            if progress_callback is not None:
+                try:
+                    callback_result = progress_callback(progress)
+                    if inspect.isawaitable(callback_result):
+                        await callback_result
+                except Exception:
+                    # Activity reporting must never interrupt the actual
+                    # application attempt. Outcome persistence remains the
+                    # authoritative terminal audit trail.
+                    logger.warning(
+                        "Application progress callback failed for %s",
+                        url,
+                        exc_info=True,
+                    )
+
+            if preview_callback is not None:
+                async def emit_preview(frame: bytes) -> None:
+                    callback_result = preview_callback(frame, progress)
+                    if inspect.isawaitable(callback_result):
+                        await callback_result
+
+                result = await _apply_in_tab(
+                    context,
+                    url,
+                    plat,
+                    cfg,
+                    job.get("cover_note", ""),
+                    preview_callback=emit_preview,
+                )
+            else:
+                result = await _apply_in_tab(
+                    context, url, plat, cfg, job.get("cover_note", ""),
+                )
             if result.get("manual_required"):
                 external_url = result.get("external_url") or url
                 manual_required.append({**job, **result})

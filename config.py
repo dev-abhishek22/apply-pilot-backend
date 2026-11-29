@@ -31,7 +31,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "phone": "",
     "location": "India",
     "experience_years": 3,
-    "browser": {"headless": False},
+    "browser": {"headless": True},
     "search": {"default_location": "India", "save_min_score": 0.50},
     "database": {
         "host": "127.0.0.1",
